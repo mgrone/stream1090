@@ -106,6 +106,10 @@ public:
 		return Iterator(m_map.find(icao & 0xFFFFFFu));
 	}
 
+	[[nodiscard]] bool contains(uint32_t icao) const noexcept {
+		return m_map.contains(icao);
+	}
+
 	[[nodiscard]] Iterator findWithCA(uint32_t icaoWithCA) const noexcept {
 		const uint16_t idx = m_map.find(icaoWithCA & 0xFFFFFFu);
 		if (idx == CuckooMap<MapSize>::kInvalidValue) [[likely]]

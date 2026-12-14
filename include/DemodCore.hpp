@@ -237,7 +237,7 @@ public:
 		const CRC::crc_t syndrome = isShort
 			? m_shiftRegisters.getCRC_56(streamIndex)
 			: m_shiftRegisters.getCRC_112(streamIndex);
-		if (syndrome != 0 && m_cache.find(syndrome).isValid())
+		if (syndrome != 0 && m_cache.contains(syndrome))
 			return false;
 
 		if (isShort)
