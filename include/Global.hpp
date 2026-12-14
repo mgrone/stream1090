@@ -11,7 +11,7 @@
 
 // visible to every translation unit that instantiates a sampler
 #ifndef STREAM1090_VERSION
-#define STREAM1090_VERSION "261013"
+#define STREAM1090_VERSION "261214_dev"
 #endif
 
 struct GlobalOptions {

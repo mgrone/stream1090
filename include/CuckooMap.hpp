@@ -19,15 +19,19 @@ public:
     constexpr void clear() noexcept { m_keys.fill(kEmptyKey); }
 
     // Hot path: reads ONLY from the 4 KB m_keys array on misses
-    [[nodiscard]] constexpr uint16_t find(uint32_t icao) const noexcept {
+   [[nodiscard]] constexpr uint16_t find(uint32_t icao) const noexcept {
         const uint32_t i1 = h1(icao);
-        if (m_keys[i1] == icao) [[unlikely]] return m_values[i1];
-
         const uint32_t i2 = h2(icao);
-        if (m_keys[i2] == icao) [[unlikely]] return m_values[i2];
 
-        return kInvalidValue;
+        const bool hit1 = (m_keys[i1] == icao);
+        const bool hit2 = (m_keys[i2] == icao);
+
+        // Branchless selection (compiles to CMOV instructions)
+        uint16_t res = hit1 ? m_values[i1] : kInvalidValue;
+        res = hit2 ? m_values[i2] : res;
+        return res;
     }
+
 
     // Inserts or updates (icao -> idx).
     // Returns kInvalidValue if nothing was displaced, or the displaced value on a kick cycle.
