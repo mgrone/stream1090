@@ -481,10 +481,6 @@ public:
 		if (crc ==  0)
 			return false;
 		const auto e = m_cache.find(crc);
-		// if this is not in the list of known planes, we have to leave
-		if (!e.isValid()) {
-			return false;
-		}
 
 		if (m_cache.isAlive(e)) {
 			// log that this message is a good message
@@ -512,16 +508,14 @@ public:
 		// for DF 0, 4, 5 we have address parity, i.e. the crc of a valid message corresponds to the address of the transponder
 		// check if we have a trustworthy address in our cache
 		const auto e = m_cache.find(crc);
-		// if this is not in the list of known planes, we have to leave
-		if (!e.isValid())
-			return false;
 
 		if (m_cache.isAlive(e)) {
 			// log that this message is a good message
 			logStats(Stats::ACAS_SURV_GOOD_MESSAGE);
 			// output the message
 			return sendFrameShortAligned(streamIndex, downlinkFormat, crc, frameShort, e);		
-		} 
+		}
+		
 		return false;
 	}
 

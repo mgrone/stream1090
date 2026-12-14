@@ -43,6 +43,8 @@ namespace Stats {
         DF11_ICAO_CA_FOUND_BAD_CRC,
         DF11_NEW_GOOD_CRC,
 
+        ICAO_NOT_FOUND,
+        ICAO_NOT_VALID,
         NUM_EVENTS
     };
 
@@ -253,6 +255,8 @@ private:
             }
         }
         out << s.getCount(NUM_ITERATIONS) << " iterations @1MHz" << std::endl; 
+        out << "Invalid icaos : "   << s.getCount(ICAO_NOT_VALID) << std::endl;
+        out << "Not found icaos : " << s.getCount(ICAO_NOT_FOUND) << std::endl;
     }
 
     inline void printTick(StatsLog& stats, std::ostream& out) {
