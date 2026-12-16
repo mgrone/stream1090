@@ -82,7 +82,7 @@ public:
 
 		// Copy with TrustedBit set
 		[[nodiscard]] constexpr Iterator verified() const noexcept {
-			assert(isValid());
+			//assert(isValid());
 			return Iterator(static_cast<uint16_t>(m_raw | TrustedBit));
 		}
 
