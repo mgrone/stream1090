@@ -8,46 +8,46 @@
 #pragma once
 
 #include <array>
-#include <cstdlib>
+#include <cassert>
+#include <cmath>
+#include <cstdint>
 #include <limits>
-#include <memory>
 #include "CuckooMap.hpp"
 #include "IndexPool.hpp"
 
-
 class ICAOTable {
 public:
-	// maximum number of plane information to be stored
+	// Maximum number of plane entries stored simultaneously
 	static constexpr std::size_t MaxPlanes = 512;
-	// the size of the hash map should be a power of two at least twice the size of the max plane count
-    static constexpr std::size_t MapSize   = 1024;
+	// Hash map size (power of two >= 2 * MaxPlanes)
+	static constexpr std::size_t MapSize   = 1024;
+	// 24-bit ICAO address mask (strips capability / control bits)
+	static constexpr uint32_t ICAOMask = 0x00FFFFFFu;
 
-	static constexpr auto TTL_not_trusted { 10 };
-	static constexpr auto TTL_trusted { 30 };
-	// tick() runs at 1 MHz. A DF11 frame lasts 56 us, so 100 us excludes
-	// detections of the same transmission while two seconds keeps the pair local.
-	static constexpr uint32_t DF11CandidateMinTicks { 100 };
-	static constexpr uint32_t DF11CandidateMaxTicks { 2'000'000 };
-	// Apply the same separation limits when corroborating rejected AP frames.
-	static constexpr uint32_t RejectedCandidateMinTicks { 100 };
-	static constexpr uint32_t RejectedCandidateMaxTicks { 2'000'000 };
-	//static constexpr auto ALT_delta_25ft { 80 };
-	static constexpr auto ALT_delta_ft { 2000 };
-	static constexpr auto AltitudeUnset { std::numeric_limits<int16_t>::min() };
-    // number if bits used for the look up table 
-	static constexpr auto NumBits { 16 };
+	// Time-to-live in seconds
+	static constexpr uint8_t TTL_not_trusted = 10;
+	static constexpr uint8_t TTL_trusted     = 30;
 
-    // Length of the table
-	static constexpr auto Size{ 0x1 << NumBits };
+	// 1 MHz tick windows (56 us frame duration -> 100 us excludes same-burst phase duplicates)
+	static constexpr uint32_t DF11CandidateMinTicks     = 100;
+	static constexpr uint32_t DF11CandidateMaxTicks     = 2'000'000;
+	static constexpr uint32_t TrustCandidateMinTicks    = 100;
+	static constexpr uint32_t TrustCandidateMaxTicks    = 30'000'000;
+	static constexpr uint32_t RejectedCandidateMinTicks = 100;
+	static constexpr uint32_t RejectedCandidateMaxTicks = 2'000'000;
 
-    // lookup mask
-    static constexpr uint32_t HashMask{(0x1 << NumBits) - 1};
-  
+	// Altitude & squawk validation constants
+	static constexpr int32_t ALT_delta_ft  = 2000;
+	static constexpr int16_t AltitudeUnset = std::numeric_limits<int16_t>::min();
+
 	class Iterator {
 	public:
-		static constexpr uint16_t InvalidRaw  = 0xFFFFu;
-		static constexpr uint16_t TrustedBit  = 0x8000u;
-		static constexpr uint16_t IndexMask   = 0x7FFFu; // Bits 0..14 (supports up to 32,767 planes)
+		static constexpr uint16_t InvalidRaw = 0xFFFFu;
+		static constexpr uint16_t TrustedBit = 0x8000u; // Bit 15
+		static constexpr uint16_t IndexMask  = static_cast<uint16_t>(MaxPlanes - 1); // 0x01FFu for 512
+
+		static_assert(MaxPlanes > 0 && MaxPlanes <= 1024 && ((MaxPlanes & (MaxPlanes - 1)) == 0),
+			"MaxPlanes must be a power of two in [1, 1024]");
 
 		constexpr Iterator() noexcept = default;
 
@@ -76,7 +76,14 @@ public:
 
 		// Masked slot index in [0, MaxPlanes - 1] for indexing m_table / m_squawkAlt / m_msgStatTable
 		[[nodiscard]] constexpr uint16_t index() const noexcept {
+			//assert(isValid());
 			return m_raw & IndexMask;
+		}
+
+		// Copy with TrustedBit set
+		[[nodiscard]] constexpr Iterator verified() const noexcept {
+			assert(isValid());
+			return Iterator(static_cast<uint16_t>(m_raw | TrustedBit));
 		}
 
 		// Raw packed value for storing in Map
@@ -90,44 +97,34 @@ public:
 		uint16_t m_raw = InvalidRaw;
 	};
 
-	// CuckooMap that maps from icao hexs (uint32) to unique index 0...MaxPlanes-1 (uint16) 
-	// using twice the amount of MaxPlanes (MapSize). An empty icao entry is 0.  
-	// An invalid index is the one from the iterator.
-	using Map = CuckooMap<uint32_t, uint16_t, MapSize, 0, Iterator::InvalidRaw>;
 
-	// The indices in 0...MaxPlanes-1 are being administered with a free list. 
-	// This is what Pool is used for. 
+	// Maps 24-bit ICAO hex -> packed Iterator::raw() (EmptyKey = 0, InvalidValue = Iterator::InvalidRaw)
+	using Map  = CuckooMap<uint32_t, uint16_t, MapSize, 0, Iterator::InvalidRaw>;
+	// Administers free slot indices in [0, MaxPlanes - 1]
 	using Pool = IndexPool<uint16_t, MaxPlanes, Iterator::InvalidRaw>;
 
-
-    // icao address entry
-    struct Entry {
-        // icao address together with the transponder capabilities
-        uint32_t icao;
-    };
+	struct Entry {
+		// 24-bit ICAO address packed with transponder capability (CA) bits
+		uint32_t icao;
+	};
 
 	struct TTLEntry {
-		// time to live for an untrusted entry
 		uint8_t ttl;
-
-		// time to live for the trusted version
 		uint8_t ttl_trusted;
 	};
 
 	struct MsgStatEntry {
-		// timestamp of the last message that was either emitted or was a dupe
+		// Timestamp (1 MHz ticks) of the last emitted or deduplicated message
 		uint64_t last_time;
 	};
 
 	struct SquawkAlt {
-		// the last sqauwk code received
 		uint16_t squawk_cnt : 3;
-		uint16_t squawk : 13;
-
-		// the last altitude in feet received
-		uint8_t altitude_cnt;
-		int16_t altitude_25ft;
+		uint16_t squawk     : 13;
+		uint8_t  altitude_cnt;
+		int16_t  altitude_25ft;
 	};
+
 
 	ICAOTable() noexcept {
 		m_table.fill(Entry{0});
@@ -136,48 +133,59 @@ public:
 		m_squawkAlt.fill(SquawkAlt{0, 0, 0, AltitudeUnset});
 	}
 
+	// simple lookup by icao hex
 	[[nodiscard]] Iterator find(uint32_t icao) const noexcept {
-		return Iterator(m_map.find(icao & 0xFFFFFFu));
+		return Iterator(m_map.find(icao & ICAOMask));
 	}
 
+	// simple check for containment by icao hex
 	[[nodiscard]] bool contains(uint32_t icao) const noexcept {
-		return m_map.contains(icao);
+		return m_map.contains(icao & ICAOMask);
 	}
 
+	// looks up an icao together with the transponder capabilites
 	[[nodiscard]] Iterator findWithCA(uint32_t icaoWithCA) const noexcept {
-		const uint16_t idx = m_map.find(icaoWithCA & 0xFFFFFFu);
-		if (idx == Map::Invalid) [[likely]]
+		// first find the entry without CA
+		const Iterator it(m_map.find(icaoWithCA & ICAOMask));
+		if (!it) [[likely]]
 			return Iterator();
 
-		return (m_table[idx].icao == icaoWithCA) ? Iterator(idx) : Iterator();
+		// check the local table if they match
+		return (m_table[it.index()].icao == icaoWithCA) ? it : Iterator();
 	}
 
 	Iterator insertWithCA(uint32_t icaoWithCA) noexcept {
-		const uint32_t icao = icaoWithCA & 0xFFFFFFu;
+		const uint32_t icao = icaoWithCA & ICAOMask;
 		if (icao == 0)
 			return Iterator();
 
-		// Existing aircraft: refresh CA bits in m_table without resetting state
-		if (const uint16_t existing = m_map.find(icao); existing != Map::Invalid) {
-			m_table[existing].icao = icaoWithCA;
-			return Iterator(existing);
+		// Existing aircraft: refresh CA bits in m_table while preserving trust state
+		if (const Iterator existing(m_map.find(icao)); existing) {
+			m_table[existing.index()].icao = icaoWithCA;
+			return existing;
 		}
 
+		// get a new index for the icao
 		const uint16_t idx = m_pool.allocate();
 		if (idx == Pool::Invalid)
 			return Iterator();
 
 		doResetEntry(idx);
 		m_table[idx].icao = icaoWithCA;
-
-		const uint16_t evicted = m_map.insert(icao, idx);
-		if (evicted != Map::Invalid) [[unlikely]] {
-			doResetEntry(evicted);
-			m_pool.free(evicted);
+		// setup the iterator but without the trusted flag set.
+		const Iterator created(idx, false);
+		// insert the id into the map. Note that created.raw = idx
+		const uint16_t evictedRaw = m_map.insert(icao, created.raw());
+		// deal with a possible evicted entry because of a collision
+		if (evictedRaw != Map::Invalid) [[unlikely]] {
+			// release the index of the evicted entry
+			const uint16_t evictedIdx = Iterator(evictedRaw).index();
+			doResetEntry(evictedIdx);
+			m_pool.free(evictedIdx);
 		}
-
-		return Iterator(idx);
+		return created;
 	}
+
 
 
 	bool confirmDF11Candidate(uint32_t icaoWithCA) noexcept {
@@ -204,8 +212,6 @@ public:
 	// matches the trust TTL, and sparse emitters (TIS-B at a fraction of a
 	// hertz) still make the pair. A persistently weak aircraft opens the
 	// door on its second squitter, and stays in.
-	static constexpr uint32_t TrustCandidateMinTicks { 100 };
-	static constexpr uint32_t TrustCandidateMaxTicks { 30'000'000 };
 
 	bool confirmTrustCandidate(uint32_t icaoWithCA) noexcept {
 		auto& candidate = m_trustCandidates[trustCandidateIndex(icaoWithCA)];
@@ -259,22 +265,34 @@ public:
 		return it.isValid() && isTrusted(it);
 	}
 
-	void markAsTrustedSeen(const Iterator& entry) noexcept {
-		m_TTL[entry.index()].ttl_trusted = TTL_trusted;
-		m_TTL[entry.index()].ttl = TTL_not_trusted;
+		// Promotes entry to trusted in both m_TTL and m_map, and refreshes both TTLs
+	Iterator markAsTrustedSeen(Iterator entry) noexcept {
+		const uint16_t idx = entry.index();
+		m_TTL[idx].ttl_trusted = TTL_trusted;
+		m_TTL[idx].ttl         = TTL_not_trusted;
+
+		if (!entry.isTrusted()) {
+			const uint32_t icao = m_table[idx].icao & ICAOMask;
+			const Iterator verified = entry.verified();
+			[[maybe_unused]] const auto evicted = m_map.insert(icao, verified.raw());
+			assert(evicted == Map::Invalid && "Updating an existing key cannot evict");
+			return verified;
+		}
+		return entry;
 	}
 
-	void markAsSeen(const Iterator& entry, uint16_t ttl = TTL_not_trusted) noexcept {
+	void markAsSeen(Iterator entry, uint8_t ttl = TTL_not_trusted) noexcept {
 		m_TTL[entry.index()].ttl = ttl;
 	}
 
-	bool isTrusted(const Iterator& entry) const noexcept {
+	[[nodiscard]] bool isTrusted(Iterator entry) const noexcept {
 		return isAlive(entry) && (m_TTL[entry.index()].ttl_trusted > 0);
 	}
 
-	bool isAlive(const Iterator& entry) const noexcept {
-		return m_TTL[entry.index()].ttl > 0;
+	[[nodiscard]] bool isAlive(Iterator entry) const noexcept {
+		return entry.isValid() && (m_TTL[entry.index()].ttl > 0);
 	}
+
 
 	bool checkSquawk(const Iterator& entry, uint16_t newSquawk) noexcept {
 		if (newSquawk == 0) {

@@ -128,10 +128,12 @@ public:
 
 		// 1. Address-Parity formats: DF in {0, 4, 5, 16, 20, 21}
 		if (ModeS::isAddressParityDF(df)) {
-			if (crc != 0 && m_cache.contains(crc)) [[unlikely]] {
-				return (df < 16)
-					? handleAcasSurvShortMessage(streamIndex, df)
-					: handleAcasCommBLongMessage(streamIndex, df);
+			if (crc != 0) {
+				if (const auto it = m_cache.find(crc); it.isTrusted()) [[unlikely]] {
+					return (df < 16)
+						? handleAcasSurvShortMessage(streamIndex, df, crc, it)
+						: handleAcasCommBLongMessage(streamIndex, df, crc, it);
+				}
 			}
 			return false;
 		}
@@ -143,6 +145,7 @@ public:
 
 		return handleExtSquitterLongMessage(streamIndex, df);
 	}
+
 
 	bool sendFrameLongAligned(int,
 							  const uint8_t downlinkFormat, 
@@ -441,47 +444,19 @@ public:
 	}
 
 	/// @brief Handler for long ACAS and Comm-B messages
-	/// @return returns true if a message has been send to the output
-	bool handleAcasCommBLongMessage(int streamIndex, const uint8_t& downlinkFormat) {
-		auto frame = m_shiftRegisters.extractAlignedFrameLong(streamIndex);
-		auto crc = m_shiftRegisters.getCRC_112(streamIndex);
-		// a valid message has the icao overlaid, i.e., check if crc corresponds to 
-		// a known, active and trusted address
-		if (crc ==  0)
-			return false;
-		const auto e = m_cache.find(crc);
-
-		if (m_cache.isAlive(e)) {
-			// log that this message is a good message
-			logStats(Stats::COMM_B_GOOD_MESSAGE);
-			// output the message
-			return sendFrameLongAligned(streamIndex, downlinkFormat, crc, frame, e);
-		}
-
-		return false;
+	/// @return returns true if a message has been sent to the output
+	bool handleAcasCommBLongMessage(int streamIndex, uint8_t downlinkFormat, CRC::crc_t icao, ICAOTable::Iterator it) noexcept {
+		const auto frame = m_shiftRegisters.extractAlignedFrameLong(streamIndex);
+		logStats(Stats::COMM_B_GOOD_MESSAGE);
+		return sendFrameLongAligned(streamIndex, downlinkFormat, icao, frame, it);
 	}
 
-	/// @brief This function handles the downlink formats 0 (short acas reply), 4 (altitude reply), and 5 (identity reply)
-	/// @return returns true if a message has been send to the output
-	bool handleAcasSurvShortMessage(int streamIndex, const uint8_t& downlinkFormat) {
-		// get the short message frame
+	/// @brief Handler for downlink formats 0 (short ACAS), 4 (altitude), and 5 (identity)
+	/// @return returns true if a message has been sent to the output
+	bool handleAcasSurvShortMessage(int streamIndex, uint8_t downlinkFormat, CRC::crc_t icao, ICAOTable::Iterator it) noexcept {
 		const auto frameShort = m_shiftRegisters.extractAlignedFrameShort(streamIndex);
-		const auto crc = m_shiftRegisters.getCRC_56(streamIndex);
-
-		if (crc ==  0)
-			return false;
-		// for DF 0, 4, 5 we have address parity, i.e. the crc of a valid message corresponds to the address of the transponder
-		// check if we have a trustworthy address in our cache
-		const auto e = m_cache.find(crc);
-
-		if (m_cache.isAlive(e)) {
-			// log that this message is a good message
-			logStats(Stats::ACAS_SURV_GOOD_MESSAGE);
-			// output the message
-			return sendFrameShortAligned(streamIndex, downlinkFormat, crc, frameShort, e);		
-		}
-		
-		return false;
+		logStats(Stats::ACAS_SURV_GOOD_MESSAGE);
+		return sendFrameShortAligned(streamIndex, downlinkFormat, icao, frameShort, it);
 	}
 
 	/// @brief Helper function for all-call replies (DF11) with a crc of zero. Either received correctly or repaired with 1-bit error correction
