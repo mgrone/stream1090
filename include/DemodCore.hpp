@@ -258,7 +258,7 @@ public:
 		return true;
 	}
 
-		/// @brief Handles uncorrupted Explicit-ICAO frames (DF 17/18/19 with crc == 0,
+	/// @brief Handles uncorrupted Explicit-ICAO frames (DF 17/18/19 with crc == 0,
 	///        and DF 11 with crc < 80). `it` has already passed isDuplicateInTime().
 	bool handleCleanExplicitICAO(int streamIndex, uint8_t df, CRC::crc_t crc, uint32_t icao, ICAOTable::Iterator it) noexcept {
 		if (df == 11) {
@@ -277,17 +277,20 @@ public:
 				return sendFrameShortAligned(11, frameShort, it);
 			}
 
-			if (!Plausibility::checkICAO(icao)) {
+			if (!Plausibility::checkICAO(icao) || !Plausibility::checkDF11(frameShort)) {
 				//Log::debug("DemodCore") << "Trying to insert invalid icao from DF-11 " << std::hex << icao;
 				return false;
 			}
-			
+
 			if (const auto created = m_cache.insertWithCA(icaoWithCA); created.isValid()) {
-				m_cache.markAsSeen(created);
+				const uint8_t initialTtl = (crc == 0) ? ICAOTable::TTL_not_trusted : 2;
+				m_cache.markAsSeen(created, initialTtl);
 				m_cache.setBusyUntilUs(created, timeUs() + ModeS::ShortFrameDurationUs);
 			}
+
 			return false;
 		}
+
 
 		// Extended Squitter: DF 17, 18, or 19 (crc == 0)
 		const Bits128 frame       = m_shiftRegisters.extractAlignedFrameLong(streamIndex);
@@ -495,17 +498,10 @@ private:
     	return false;
 	}
 
-	
 	// while dealing with a single stream, this holds a copy of the frame
 	// from the previous stream  
 	alignas(16) Bits128 m_prevLongFrame;
 	alignas(16) uint64_t m_prevShortFrame{ 0 };
-
-	struct StreamData {
-		int df;
-		uint32_t icao;
-		ICAOTable::Iterator it;
-	};
 	
 	// plane lookup table
 	ICAOTable m_cache; 

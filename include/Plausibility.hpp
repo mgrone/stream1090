@@ -4,8 +4,8 @@
 
 namespace Plausibility {
     
-    // this function does a rough range check on a 24 bit icao hex
-    inline bool checkICAO(const uint32_t& icao) {
+    // Rough range check on a 24-bit ICAO hex
+    [[nodiscard]] constexpr bool checkICAO(uint32_t icao) noexcept {
         /* Coarse ranges. May produce false positives, but that is fine.
            These have been obtain from suspicious.py
                 004000 - 0DFFFF
@@ -41,16 +41,24 @@ namespace Plausibility {
         }
     }
     
-    // checks basic properties of a DF-17 frame
-    inline bool checkDF17(const Bits128& frame) {
-        // transponder capability check. 1,2,3 do not have ADS-B.
-        auto ca = ModeS::getField<ModeS::DF17::CA>(frame);
+    // Checks basic properties of a DF-11 frame
+    [[nodiscard]] constexpr bool checkDF11(uint64_t frame) noexcept {
+        // Bits 5..7 (from MSB of 56-bit frame) are the 3-bit Capability (CA) field:
+        // CA 1..3 are reserved in ICAO Annex 10.
+        const uint8_t ca = ModeS::getField<ModeS::DF11::CA>(frame);
+        return ca == 0 || ca >= 4;
+    }
+
+    // Checks basic properties of a DF-17 frame
+    [[nodiscard]] constexpr bool checkDF17(const Bits128& frame) noexcept {
+        // Transponder capability check: 1, 2, 3 are reserved and do not have ADS-B.
+        const auto ca = ModeS::getField<ModeS::DF17::CA>(frame);
         if ((1 <= ca) && (ca <= 3))
             return false;
 
-        // message typecode 23 ... 27 are not allowed
-        auto tc = ModeS::getField<ModeS::DF17::Typecode>(frame);
-        if ((23 <= tc) && (tc <= 27))
+        // Message typecodes 0 (invalid), 23..27 (reserved), and 30 (reserved) are not allowed
+        const auto tc = ModeS::getField<ModeS::DF17::Typecode>(frame);
+        if (tc == 0 || ((23 <= tc) && (tc <= 27)) || tc == 30)
             return false;
 
         return true;
