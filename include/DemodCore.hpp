@@ -96,23 +96,52 @@ public:
 		uint64_t handledStreams = m_shiftRegisters.shiftInNewBits(cmp);
 		// the streams and crc's are ready
 		m_cache.tick();
-
+		// keep a copy of the current time before entering the loop
 		const uint64_t baseTime = m_currTime;
 		while (handledStreams) {
 			const auto i = std::countr_zero(handledStreams);
-			// handleStream() looks at m_currTime, so keep it in step
+			// dispatchStream() looks at m_currTime
 			m_currTime = baseTime + i;
-			if (addressParityRejects(uint32_t(i))) {
-				handledStreams &= handledStreams - 1;
-				continue;
-			}
-			handleStream(i);
+			// call the dispatcher
+			dispatchStream(i);
 			handledStreams &= handledStreams - 1;
 		}
+		// advance time
 		m_currTime = baseTime + NumStreams;
-
+		// and log that we did one iteration at 1 MHz
 		logStats(Stats::NUM_ITERATIONS);
 	}
+
+	// Dispatcher function for handling messages based on the downlink format
+	bool dispatchStream(int streamIndex) noexcept {
+		const auto df  = m_shiftRegisters.getDF(streamIndex);
+		const auto crc = m_shiftRegisters.getCRC(streamIndex);
+
+		// 1. Address-Parity formats: DF in {0, 4, 5, 16, 20, 21}
+		if (ModeS::isAddressParityDF(df)) {
+			const bool isShort = (df < 16);
+
+			if (crc != 0 && m_cache.contains(crc)) [[unlikely]] {
+				return isShort
+					? handleAcasSurvShortMessage(streamIndex, df)
+					: handleAcasCommBLongMessage(streamIndex, df);
+			}
+
+			if (isShort)
+				phaseDupCheckShort(m_shiftRegisters.extractAlignedFrameShort(streamIndex));
+			else
+				phaseDupCheckLong(m_shiftRegisters.extractAlignedFrameLong(streamIndex));
+			return false;
+		}
+
+		// 2. Explicit-ICAO formats (guaranteed DF in {11, 17, 18, 19}):
+		if (df == 11) {
+			return handleDF11ShortMessage(streamIndex);
+		}
+
+		return handleExtSquitterLongMessage(streamIndex, df);
+	}
+
 
 	bool sendFrameLongAligned(int,
 							  const uint8_t downlinkFormat, 
@@ -229,8 +258,8 @@ public:
 	/// step exactly as the corresponding handler would have done.
 	bool addressParityRejects(uint32_t streamIndex) noexcept {
 		const auto df = m_shiftRegisters.getDF(streamIndex);
-		const bool isShort = (df == 0) || (df == 4) || (df == 5);
-		const bool isLong = (df == 16) || (df == 20) || (df == 21);
+		const bool isShort = ModeS::isShortAddressParityDF(df);
+		const bool isLong  = ModeS::isLongAddressParityDF(df);
 		if (!isShort && !isLong)
 			return false;
 
@@ -245,36 +274,6 @@ public:
 		else
 			phaseDupCheckLong(m_shiftRegisters.extractAlignedFrameLong(streamIndex));
 		return true;
-	}
-
-	// Dispatcher function for handling messages based on the downlink format  
-	bool handleStream(int streamIndex) {
-		const auto downlinkFormat = m_shiftRegisters.getDF(streamIndex);
-		
-		switch (downlinkFormat)
-		{
-		case 0: // acas
-		case 4: // surveillance altitude
-		case 5: // surveillance identity
-			return handleAcasSurvShortMessage(streamIndex, downlinkFormat);
-		case 11: // DF 11 messages
-			return handleDF11ShortMessage(streamIndex);
-
-		// Extended squitter messages
-		case 17:
-		case 18:
-		case 19:
-			return handleExtSquitterLongMessage(streamIndex, downlinkFormat);
-		//  ACAS, Comm-B Messages
-		case 16:
-		case 20:
-		case 21:
-			return handleAcasCommBLongMessage(streamIndex, downlinkFormat);
-		default:
-			break;
-		}
-
-		return false;
 	}
 
 	/// @brief Handler for the extended squitter messages
@@ -714,6 +713,12 @@ private:
 	alignas(16) Bits128 m_prevLongFrame;
 	alignas(16) uint64_t m_prevShortFrame{ 0 };
 
+	struct StreamData {
+		int df;
+		uint32_t icao;
+		ICAOTable::Iterator it;
+	};
+	
 	// plane lookup table
 	ICAOTable m_cache; 
 	

@@ -11,7 +11,6 @@
 #include <cstdlib>
 #include <limits>
 #include <memory>
-//#include "BitSetFixed.hpp"
 #include "CuckooMap.hpp"
 #include "IndexPool.hpp"
 
@@ -44,6 +43,63 @@ public:
     // lookup mask
     static constexpr uint32_t HashMask{(0x1 << NumBits) - 1};
   
+	class Iterator {
+	public:
+		static constexpr uint16_t InvalidRaw  = 0xFFFFu;
+		static constexpr uint16_t TrustedBit  = 0x8000u;
+		static constexpr uint16_t IndexMask   = 0x7FFFu; // Bits 0..14 (supports up to 32,767 planes)
+
+		constexpr Iterator() noexcept = default;
+
+		// Construct from a raw packed map entry (e.g., from Map::find)
+		constexpr explicit Iterator(uint16_t raw) noexcept : m_raw(raw) {
+			assert(raw == InvalidRaw || (raw & IndexMask) < MaxPlanes);
+		}
+
+		// Construct from a pool index + trust state
+		constexpr Iterator(uint16_t idx, bool trusted) noexcept
+			: m_raw(idx == InvalidRaw ? InvalidRaw : static_cast<uint16_t>(idx | (trusted ? TrustedBit : 0u))) {
+			assert(idx == InvalidRaw || idx < MaxPlanes);
+		}
+
+		[[nodiscard]] constexpr bool isValid() const noexcept {
+			return m_raw != InvalidRaw;
+		}
+
+		[[nodiscard]] constexpr explicit operator bool() const noexcept {
+			return isValid();
+		}
+
+		[[nodiscard]] constexpr bool isTrusted() const noexcept {
+			return isValid() && ((m_raw & TrustedBit) != 0);
+		}
+
+		// Masked slot index in [0, MaxPlanes - 1] for indexing m_table / m_squawkAlt / m_msgStatTable
+		[[nodiscard]] constexpr uint16_t index() const noexcept {
+			return m_raw & IndexMask;
+		}
+
+		// Raw packed value for storing in Map
+		[[nodiscard]] constexpr uint16_t raw() const noexcept {
+			return m_raw;
+		}
+
+		constexpr bool operator==(const Iterator&) const noexcept = default;
+
+	private:
+		uint16_t m_raw = InvalidRaw;
+	};
+
+	// CuckooMap that maps from icao hexs (uint32) to unique index 0...MaxPlanes-1 (uint16) 
+	// using twice the amount of MaxPlanes (MapSize). An empty icao entry is 0.  
+	// An invalid index is the one from the iterator.
+	using Map = CuckooMap<uint32_t, uint16_t, MapSize, 0, Iterator::InvalidRaw>;
+
+	// The indices in 0...MaxPlanes-1 are being administered with a free list. 
+	// This is what Pool is used for. 
+	using Pool = IndexPool<uint16_t, MaxPlanes, Iterator::InvalidRaw>;
+
+
     // icao address entry
     struct Entry {
         // icao address together with the transponder capabilities
@@ -73,28 +129,6 @@ public:
 		int16_t altitude_25ft;
 	};
 
-	struct Iterator  {
-		static constexpr uint16_t kInvalidKey = IndexPool<MaxPlanes>::kInvalidIndex; // 0xFFFFu
-
-		// Index into m_table / m_squawkAlt / m_msgStatTable
-		uint16_t key = kInvalidKey;
-
-		// Default constructor creates an invalid iterator
-		constexpr Iterator() noexcept = default;
-
-		// Construct from a pool index (or kInvalidKey)
-		constexpr Iterator(uint16_t i) noexcept : key(i) {
-			//assert(i < MaxPlanes || i == kInvalidKey);
-		}
-
-		// True iff key is not the invalid sentinel
-		[[nodiscard]] constexpr bool isValid() const noexcept {
-			return key != kInvalidKey;
-		}
-
-		constexpr bool operator==(const Iterator&) const noexcept = default;
-	};
-
 	ICAOTable() noexcept {
 		m_table.fill(Entry{0});
 		m_TTL.fill(TTLEntry{0,0});
@@ -112,7 +146,7 @@ public:
 
 	[[nodiscard]] Iterator findWithCA(uint32_t icaoWithCA) const noexcept {
 		const uint16_t idx = m_map.find(icaoWithCA & 0xFFFFFFu);
-		if (idx == CuckooMap<MapSize>::kInvalidValue) [[likely]]
+		if (idx == Map::Invalid) [[likely]]
 			return Iterator();
 
 		return (m_table[idx].icao == icaoWithCA) ? Iterator(idx) : Iterator();
@@ -124,20 +158,20 @@ public:
 			return Iterator();
 
 		// Existing aircraft: refresh CA bits in m_table without resetting state
-		if (const uint16_t existing = m_map.find(icao); existing != CuckooMap<MapSize>::kInvalidValue) {
+		if (const uint16_t existing = m_map.find(icao); existing != Map::Invalid) {
 			m_table[existing].icao = icaoWithCA;
 			return Iterator(existing);
 		}
 
 		const uint16_t idx = m_pool.allocate();
-		if (idx == IndexPool<MaxPlanes>::kInvalidIndex)
+		if (idx == Pool::Invalid)
 			return Iterator();
 
 		doResetEntry(idx);
 		m_table[idx].icao = icaoWithCA;
 
 		const uint16_t evicted = m_map.insert(icao, idx);
-		if (evicted != CuckooMap<MapSize>::kInvalidValue) [[unlikely]] {
+		if (evicted != Map::Invalid) [[unlikely]] {
 			doResetEntry(evicted);
 			m_pool.free(evicted);
 		}
@@ -226,20 +260,20 @@ public:
 	}
 
 	void markAsTrustedSeen(const Iterator& entry) noexcept {
-		m_TTL[entry.key].ttl_trusted = TTL_trusted;
-		m_TTL[entry.key].ttl = TTL_not_trusted;
+		m_TTL[entry.index()].ttl_trusted = TTL_trusted;
+		m_TTL[entry.index()].ttl = TTL_not_trusted;
 	}
 
 	void markAsSeen(const Iterator& entry, uint16_t ttl = TTL_not_trusted) noexcept {
-		m_TTL[entry.key].ttl = ttl;
+		m_TTL[entry.index()].ttl = ttl;
 	}
 
 	bool isTrusted(const Iterator& entry) const noexcept {
-		return isAlive(entry) && (m_TTL[entry.key].ttl_trusted > 0);
+		return isAlive(entry) && (m_TTL[entry.index()].ttl_trusted > 0);
 	}
 
 	bool isAlive(const Iterator& entry) const noexcept {
-		return m_TTL[entry.key].ttl > 0;
+		return m_TTL[entry.index()].ttl > 0;
 	}
 
 	bool checkSquawk(const Iterator& entry, uint16_t newSquawk) noexcept {
@@ -247,21 +281,21 @@ public:
 			return false;
 		}
 
-		if (m_squawkAlt[entry.key].squawk == newSquawk) {
-			m_squawkAlt[entry.key].squawk_cnt = 1;
+		if (m_squawkAlt[entry.index()].squawk == newSquawk) {
+			m_squawkAlt[entry.index()].squawk_cnt = 1;
 			return true;
 		}
 
-		if (m_squawkAlt[entry.key].squawk_cnt == 0) {
-			m_squawkAlt[entry.key].squawk = newSquawk;
+		if (m_squawkAlt[entry.index()].squawk_cnt == 0) {
+			m_squawkAlt[entry.index()].squawk = newSquawk;
 		} else {
-			m_squawkAlt[entry.key].squawk_cnt = 0;
+			m_squawkAlt[entry.index()].squawk_cnt = 0;
 		}
 		return false;
 	}
 
 	bool checkAltitude(const Iterator& entry, int32_t newAlt, bool updateState = true) noexcept {
-		auto& state = m_squawkAlt[entry.key];
+		auto& state = m_squawkAlt[entry.index()];
 		if (state.altitude_25ft == AltitudeUnset) {
 			if (updateState)
 				state.altitude_25ft = newAlt / 25;
@@ -291,7 +325,7 @@ public:
 	}
 
 	MsgStatEntry& getMsgStatEntry(const Iterator& it) noexcept {
-		return m_msgStatTable[it.key];
+		return m_msgStatTable[it.index()];
 	}
 private:
 	struct RejectedFrameCandidate {
@@ -387,6 +421,6 @@ private:
     std::array<SquawkAlt, MaxPlanes> m_squawkAlt{};
     std::array<MsgStatEntry, MaxPlanes> m_msgStatTable{};
 
-	IndexPool<MaxPlanes> m_pool;
-	CuckooMap<MapSize> 	 m_map;
+	Pool m_pool;
+	Map  m_map;
 };

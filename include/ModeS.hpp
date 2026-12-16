@@ -16,7 +16,37 @@
 #include "BitUtils.hpp"
 #include "ModeS_BitFields.hpp"
 
+#pragma once
+
+#include <cstdint>
+
 namespace ModeS {
+	// Returns true iff df is in {0, 4, 5} (56-bit Address/Parity formats)
+	[[nodiscard]] inline constexpr bool isShortAddressParityDF(uint8_t df) noexcept {
+		constexpr uint32_t Mask = (1u << 0) | (1u << 4) | (1u << 5); // 0x00000031u
+		return (df < 32) && (((Mask >> (df & 31u)) & 1u) != 0);
+	}
+
+	// Returns true iff df is in {16, 20, 21} (112-bit Address/Parity formats)
+	[[nodiscard]] inline constexpr bool isLongAddressParityDF(uint8_t df) noexcept {
+		constexpr uint32_t Mask = (1u << 16) | (1u << 20) | (1u << 21); // 0x00310000u
+		return (df < 32) && (((Mask >> (df & 31u)) & 1u) != 0);
+	}
+
+	// Returns true iff df is in {0, 4, 5, 16, 20, 21} (ICAO is XORed into CRC)
+	[[nodiscard]] inline constexpr bool isAddressParityDF(uint8_t df) noexcept {
+		constexpr uint32_t Mask =
+			(1u << 0)  | (1u << 4)  | (1u << 5) |
+			(1u << 16) | (1u << 20) | (1u << 21); // 0x00310031u
+		return (df < 32) && (((Mask >> (df & 31u)) & 1u) != 0);
+	}
+
+	// Returns true iff df is in {11, 17} (frames carrying an explicit 24-bit AA field)
+	[[nodiscard]] inline constexpr bool isExplicitIcaoDF(uint8_t df) noexcept {
+		constexpr uint32_t Mask = (1u << 11) | (1u << 17); // 0x00020800u
+		return (df < 32) && (((Mask >> (df & 31u)) & 1u) != 0);
+	}
+
 
 	constexpr inline uint32_t extractICAOWithCA_Short(const uint64_t& frameShort) {
 		return getField<DF11::ICAOWithCA>(frameShort);

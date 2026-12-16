@@ -42,6 +42,11 @@ class alignas(16) ShiftRegistersBase {
         return m_crc_112[i];
     }
 
+    constexpr CRC::crc_t getCRC(auto i) const noexcept {
+        return (getDF(i) < 16) ? m_crc_56[i] : m_crc_112[i];
+    }
+
+
     /// The downlink format is the top five bits of the register, so keeping a
     /// separate array for it meant storing NumStreams words every sample to
     /// serve a read that only happens on a handled format. Derived here

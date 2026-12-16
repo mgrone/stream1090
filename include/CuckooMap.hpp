@@ -2,61 +2,70 @@
 
 #include <array>
 #include <bit>
+#include <concepts>
+#include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <utility>
 
-template <std::size_t TableSize = 1024>
+template <
+    std::unsigned_integral Key = uint32_t,
+    typename Value = uint16_t,
+    std::size_t TableSize = 1024,
+    Key EmptyKey = std::numeric_limits<Key>::max(),
+    Value InvalidValue = std::unsigned_integral<Value> ? std::numeric_limits<Value>::max() : Value{}
+>
+    requires ((TableSize & (TableSize - 1)) == 0) && (TableSize >= 4) && (TableSize <= (1ULL << 31))
 class CuckooMap {
-    static_assert((TableSize & (TableSize - 1)) == 0, "TableSize must be a power of 2");
-    static_assert(TableSize >= 4 && TableSize <= (1ULL << 31), "TableSize must be between 4 and 2^31");
-
 public:
-    static constexpr uint32_t kMask = static_cast<uint32_t>(TableSize - 1);
-    static constexpr uint32_t kShift = 32 - static_cast<uint32_t>(std::countr_zero(TableSize));
-    static constexpr uint32_t kEmptyKey = 0xFFFFFFFFu;
-    static constexpr uint16_t kInvalidValue = 0xFFFFu;
+    using key_type = Key;
+    using mapped_type = Value;
+
+    static constexpr uint32_t Shift = 32 - static_cast<uint32_t>(std::countr_zero(TableSize));
+    static constexpr Key Empty = EmptyKey;
+    static constexpr Value Invalid = InvalidValue;
 
     constexpr CuckooMap() noexcept { clear(); }
 
-    constexpr void clear() noexcept { m_keys.fill(kEmptyKey); }
+    constexpr void clear() noexcept { m_keys.fill(Empty); }
 
-    // Hot path: reads ONLY from the 4 KB m_keys array
-    [[nodiscard]] constexpr bool contains(uint32_t icao) const noexcept {
-        return (m_keys[h1(icao)] == icao) | (m_keys[h2(icao)] == icao);
+    // Hot path: reads ONLY from the m_keys array
+    [[nodiscard]] constexpr bool contains(Key key) const noexcept {
+        return (m_keys[h1(key)] == key) | (m_keys[h2(key)] == key);
     }
 
-    // Hot path: reads ONLY from the 4 KB m_keys array on misses
-    [[nodiscard]] constexpr uint16_t find(uint32_t icao) const noexcept {
-        const uint32_t i1 = h1(icao);
-        const uint32_t i2 = h2(icao);
+    // Hot path: reads ONLY from the m_keys array on misses
+    [[nodiscard]] constexpr Value find(Key key) const noexcept {
+        const uint32_t i1 = h1(key);
+        const uint32_t i2 = h2(key);
 
-        const bool hit1 = (m_keys[i1] == icao);
-        const bool hit2 = (m_keys[i2] == icao);
+        const bool hit1 = (m_keys[i1] == key);
+        const bool hit2 = (m_keys[i2] == key);
 
         if (hit1 | hit2) [[unlikely]] {
             return hit1 ? m_values[i1] : m_values[i2];
         }
-        return kInvalidValue;
+        return Invalid;
     }
 
-    // Inserts or updates (icao -> idx).
-    // Returns kInvalidValue if nothing was displaced, or the displaced value on a kick cycle.
-    [[nodiscard]] constexpr uint16_t insert(uint32_t icao, uint16_t idx) noexcept {
-        const uint32_t i1 = h1(icao);
-        if (m_keys[i1] == icao) { m_values[i1] = idx; return kInvalidValue; }
+    // Inserts or updates (key -> val).
+    // Returns Invalid if nothing was displaced, or the displaced value on a kick cycle.
+    [[nodiscard]] constexpr Value insert(Key key, Value val) noexcept {
+        const uint32_t i1 = h1(key);
+        if (m_keys[i1] == key) { m_values[i1] = std::move(val); return Invalid; }
 
-        const uint32_t i2 = h2(icao);
-        if (m_keys[i2] == icao) { m_values[i2] = idx; return kInvalidValue; }
+        const uint32_t i2 = h2(key);
+        if (m_keys[i2] == key) { m_values[i2] = std::move(val); return Invalid; }
 
-        uint32_t curr_key = icao;
-        uint16_t curr_val = idx;
+        Key curr_key = key;
+        Value curr_val = std::move(val);
         uint32_t pos = i1;
 
         for (int kicks = 0; kicks < 64; ++kicks) {
-            if (m_keys[pos] == kEmptyKey) {
+            if (m_keys[pos] == Empty) {
                 m_keys[pos] = curr_key;
-                m_values[pos] = curr_val;
-                return kInvalidValue;
+                m_values[pos] = std::move(curr_val);
+                return Invalid;
             }
             std::swap(m_keys[pos], curr_key);
             std::swap(m_values[pos], curr_val);
@@ -68,32 +77,36 @@ public:
         return curr_val;
     }
 
-    // Removes key and returns its associated value (or kInvalidValue if absent)
-    constexpr uint16_t erase(uint32_t icao) noexcept {
-        const uint32_t i1 = h1(icao);
-        if (m_keys[i1] == icao) {
-            m_keys[i1] = kEmptyKey;
-            return m_values[i1];
+    // Removes key and returns its associated value (or Invalid if absent)
+    constexpr Value erase(Key key) noexcept {
+        const uint32_t i1 = h1(key);
+        if (m_keys[i1] == key) {
+            m_keys[i1] = Empty;
+            return std::move(m_values[i1]);
         }
-        const uint32_t i2 = h2(icao);
-        if (m_keys[i2] == icao) {
-            m_keys[i2] = kEmptyKey;
-            return m_values[i2];
+        const uint32_t i2 = h2(key);
+        if (m_keys[i2] == key) {
+            m_keys[i2] = Empty;
+            return std::move(m_values[i2]);
         }
-        return kInvalidValue;
+        return Invalid;
     }
 
 private:
-    alignas(64) std::array<uint32_t, TableSize> m_keys{};
-    alignas(64) std::array<uint16_t, TableSize> m_values{};
+    alignas(64) std::array<Key, TableSize> m_keys{};
+    alignas(64) std::array<Value, TableSize> m_values{};
 
-    [[nodiscard]] static constexpr uint32_t h1(uint32_t key) noexcept {
-        return (key * 0x9E3779B1u) >> kShift;
+    [[nodiscard]] static constexpr uint32_t h1(Key key) noexcept {
+        if constexpr (sizeof(Key) > 4) {
+            key ^= key >> 32;
+        }
+        return (static_cast<uint32_t>(key) * 0x9E3779B1u) >> Shift;
     }
 
-    [[nodiscard]] static constexpr uint32_t h2(uint32_t key) noexcept {
-        return (key * 0x85EBCA6Bu) >> kShift;
+    [[nodiscard]] static constexpr uint32_t h2(Key key) noexcept {
+        if constexpr (sizeof(Key) > 4) {
+            key ^= key >> 32;
+        }
+        return (static_cast<uint32_t>(key) * 0x85EBCA6Bu) >> Shift;
     }
 };
-
-
