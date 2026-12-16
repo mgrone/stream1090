@@ -136,55 +136,43 @@ public:
 		// 1. Address-Parity formats: DF in {0, 4, 5, 16, 20, 21}
 		if (ModeS::isAddressParityDF(df)) {
 			if (crc != 0) {
-				// The only way we can deal with AP messages is when the icao
-				// is known and trusted. If that is not the case we bail out early
 				if (const auto it = m_cache.find(crc); it.isTrusted()) [[unlikely]] {
-					// If the plane is currently transmitting, we don't have to continue
 					if (isDuplicateInTime(df, it))
 						return false;
-					// We are good, dispatch to the corresponding function 
+
 					return (df < 16)
-						? handleAcasSurvShortMessage(streamIndex, df, crc, it)
-						: handleAcasCommBLongMessage(streamIndex, df, crc, it);
+						? handleAcasSurvShortMessage(streamIndex, df, it)
+						: handleAcasCommBLongMessage(streamIndex, df, it);
 				}
 			}
 			return false;
 		}
 
-		// 2. Explicit-ICAO formats (guaranteed DF in {11, 17, 18, 19}):
-		// On clean CRC == 0 frames, extractICAO() is uncorrupted so we can drop
-		// time-duplicates before extracting full frames or running checks.
-		if (crc == 0) {
-			// we only extract the icao hex field from the shift register.
-			// Note that this can be done without knowing if this is DF-11 and DF-17
+		// 2. Uncorrupted Explicit-ICAO formats:
+		//    - DF 17, 18, 19 with crc == 0
+		//    - DF 11 with crc < 80 (crc == 0 squitter or 0 < crc < 80 II/SI reply)
+		if (crc == 0 || (df == 11 && crc < 80)) {
 			const uint32_t icao = m_shiftRegisters.extractICAO(streamIndex);
-			// Safety check
 			if (icao == 0)
 				return false;
-			// If we know the aircraft, but it is currently transmitting, we bail out early
-			if (const auto it = m_cache.find(icao); it.isValid() && isDuplicateInTime(df, it))
+
+			const auto it = m_cache.find(icao);
+			if (it.isValid() && isDuplicateInTime(df, it))
 				return false;
+
+			return handleCleanExplicitICAO(streamIndex, df, crc, icao, it);
 		}
 
+		// 3. Damaged Explicit-ICAO formats: DF 11 (crc >= 80) or DF 17/18/19 (crc != 0)
 		if (df == 11) {
-			return handleDF11ShortMessage(streamIndex);
+			return handleDamagedDF11(streamIndex, crc);
 		}
-
-		return handleExtSquitterLongMessage(streamIndex, df);
-	}
-
-	// checks if a plane us currently transmitting
-	[[nodiscard]] bool isDuplicateInTime(uint8_t downlinkFormat, ICAOTable::Iterator it) noexcept {
-    	if (timeUs() < m_cache.busyUntilUs(it)) {
-        	logStatsDup(downlinkFormat);
-        	return true;
-    	}
-    	return false;
+		return handleDamagedExtSquitter(streamIndex, df, crc);
 	}
 
 	/// @brief Handler for long ACAS (16) and Comm-B messages (20, 21)
 	/// @return returns true if a message has been sent to the output
-	bool handleAcasCommBLongMessage(int streamIndex, uint8_t downlinkFormat, CRC::crc_t icao, ICAOTable::Iterator it) noexcept {
+	bool handleAcasCommBLongMessage(int streamIndex, uint8_t downlinkFormat, ICAOTable::Iterator it) noexcept {
 		// at this point we can assume that icao is valid and trusted
 		const auto frame = m_shiftRegisters.extractAlignedFrameLong(streamIndex);
 
@@ -193,14 +181,14 @@ public:
 			const auto alt = ModeS::decodeAltitude(alt_bits);
 			const bool altitudeAccepted = alt && m_cache.checkAltitude(it, *alt);
 			if (!altitudeAccepted
-					&& !m_cache.confirmRejectedLong(icao, frame.high(), frame.low())) {
+					&& !m_cache.confirmRejectedLong(it, frame.high(), frame.low())) {
 				return false;
 			}
 		} else {
 			// downlinkFormat == 21
 			const auto sqwk = ModeS::extractSquawkAlt_Long(frame);
 			if (!m_cache.checkSquawk(it, sqwk)
-					&& !m_cache.confirmRejectedLong(icao, frame.high(), frame.low())) {
+					&& !m_cache.confirmRejectedLong(it, frame.high(), frame.low())) {
 				return false;
 			}
 		}
@@ -211,7 +199,7 @@ public:
 
 	/// @brief Handler for downlink formats 0 (short ACAS), 4 (altitude), and 5 (identity)
 	/// @return returns true if a message has been sent to the output
-	bool handleAcasSurvShortMessage(int streamIndex, uint8_t downlinkFormat, CRC::crc_t icao, ICAOTable::Iterator it) noexcept {
+	bool handleAcasSurvShortMessage(int streamIndex, uint8_t downlinkFormat, ICAOTable::Iterator it) noexcept {
 		// at this point we can assume that icao is valid and trusted
 		const auto frameShort = m_shiftRegisters.extractAlignedFrameShort(streamIndex);
 
@@ -220,14 +208,14 @@ public:
 			const auto alt = ModeS::decodeAltitude(alt_bits);
 			const bool altitudeAccepted = alt && m_cache.checkAltitude(it, *alt);
 			if (!altitudeAccepted
-					&& !m_cache.confirmRejectedShort(icao, frameShort)) {
+					&& !m_cache.confirmRejectedShort(it, frameShort)) {
 				return false;
 			}
 		} else {
 			// downlinkFormat == 5
 			const auto sqwk = ModeS::extractSquawkAlt_Short(frameShort);
 			if (!m_cache.checkSquawk(it, sqwk)
-					&& !m_cache.confirmRejectedShort(icao, frameShort)) {
+					&& !m_cache.confirmRejectedShort(it, frameShort)) {
 				return false;
 			}
 		}
@@ -270,140 +258,130 @@ public:
 		return true;
 	}
 
+		/// @brief Handles uncorrupted Explicit-ICAO frames (DF 17/18/19 with crc == 0,
+	///        and DF 11 with crc < 80). `it` has already passed isDuplicateInTime().
+	bool handleCleanExplicitICAO(int streamIndex, uint8_t df, CRC::crc_t crc, uint32_t icao, ICAOTable::Iterator it) noexcept {
+		if (df == 11) {
+			const uint64_t frameShort = m_shiftRegisters.extractAlignedFrameShort(streamIndex);
+			const uint32_t icaoWithCA = ModeS::extractICAOWithCA_Short(frameShort);
 
-	/// @brief Handler for the extended squitter messages
-	/// @return returns true if a message has been send to the output
-	bool handleExtSquitterLongMessage(int streamIndex, uint8_t downlinkFormat) {
-		auto frame = m_shiftRegisters.extractAlignedFrameLong(streamIndex);
-		auto crc = m_shiftRegisters.getCRC_112(streamIndex);
+			if (it.isValid()) {
+				// Only refresh CA when CRC is strictly 0 (not overlaid with II/SI)
+				if (crc == 0)
+					m_cache.updateCA(it, icaoWithCA);
 
-		// A frame that only reaches crc==0 by way of the DF19->17 guess below
-		// is a repair, not a genuine clean reception; captured before the guess
-		// overwrites downlinkFormat, so the two stay distinguishable.
-		const bool wasDf19 = (downlinkFormat == 19);
+				if (!m_cache.isTrusted(it))
+					it = m_cache.markAsTrustedSeen(it);
 
-		// This is very hacky. However, we do not know about DF-19 nor seems to be many decoders.
-		// We will give it a try as a DF-17 message since 17 and 19 have hamming distance 1
-		if (downlinkFormat==19) {
-            // flip the bit so 19 -> 17
-            frame.flip(108);
-            // adjust the crc for the flipped bit
-            crc = crc ^ CRC::delta<108>();
-            // and for statistics
-            downlinkFormat = 17;
-        } 
+				logStats(Stats::DF11_ICAO_CA_FOUND_GOOD_CRC);
+				return sendFrameShortAligned(11, frameShort, it);
+			}
 
-		// if the crc is zero, we have a correct message
-		if (crc == 0) {
-			// we consider a crc of 0 as a good message
-			logStats(Stats::DF17_GOOD_MESSAGE);
-			// get the address including the CA field
-			const auto icaoWithCA = ModeS::extractICAOWithCA_Long(frame);
-			if ((icaoWithCA & 0xffffffu) == 0)
+			if (!Plausibility::checkICAO(icao)) {
+				//Log::debug("DemodCore") << "Trying to insert invalid icao from DF-11 " << std::hex << icao;
 				return false;
-			const auto e = m_cache.findWithCA(icaoWithCA);
-
-			// A trusted aircraft may renew immediately. An untrusted cache
-			// entry still needs a separate sighting before it can emit.
-			if (e.isValid() && m_cache.isTrusted(e)) {
-				m_cache.markAsTrustedSeen(e);
-				// and send the 112 bit message to the output
-				return sendFrameLongAligned(downlinkFormat, frame, e);
 			}
-
-			// A frame that only reads crc==0 because of the DF19->17 guess is a
-			// repair, not a genuine clean reception: for any address that is not
-			// already trusted (the case just above), it must not seed trust, nor
-			// register a trust-candidate sighting for a later clean reception to
-			// complete. Recovery for an address that already has trust is handled
-			// above and is unaffected.
-			if (wasDf19)
-				return false;
-
-			// This is the only door into the trusted set for a genuinely new
-			// address; an already-known-but-untrusted entry (e.g. from DF11)
-			// was screened at its own insertion, so only a fresh insert needs
-			// the check here.
-			if (!e.isValid()) {
-				if (!Plausibility::checkICAO(icaoWithCA & 0xFFFFFF)) {
-					Log::debug("DemodCore") << "Trying to insert invalid icao from DF-17 " << std::hex << (icaoWithCA & 0xFFFFFF);
-					return false;
-				}
-				// DF18's bits here are CF (Control Field), not DF17's CA: CF values
-				// 1-3 are ordinary DF18 report types (e.g. CF=2 Fine TIS-B with a
-				// real ICAO address), not "no ADS-B capability" as they would be
-				// for DF17's CA. Only native DF17 reaches this check; converted
-				// DF19 frames have already been emitted or rejected above.
-				if (downlinkFormat != 18 && !Plausibility::checkDF17(frame)) {
-					Log::debug("DemodCore") << "Trying to insert by wrong DF-17 message  " << std::hex << (icaoWithCA & 0xFFFFFF);
-					return false;
-				}
+			
+			if (const auto created = m_cache.insertWithCA(icaoWithCA); created.isValid()) {
+				m_cache.markAsSeen(created);
+				m_cache.setBusyUntilUs(created, timeUs() + ModeS::ShortFrameDurationUs);
 			}
-
-			// The first sighting enters the cache untrusted. Promotion needs
-			// another sighting at least 100 us later, even while that entry lives.
-			const bool confirmed = m_cache.confirmTrustCandidate(icaoWithCA);
-			const auto it = e.isValid() ? e : m_cache.insertWithCA(icaoWithCA);
-			if (confirmed) {
-				m_cache.markAsTrustedSeen(it);
-				return sendFrameLongAligned(downlinkFormat, frame, it);
-			}
-			m_cache.markAsSeen(it);
 			return false;
-		} else {
-			// the crc is not zero, so we might have a broken message
-			logStats(Stats::DF17_BAD_MESSAGE);
-			// Ask the error table for a possible fix
-			const auto fix_op = CRC::df17ErrorTable.lookup(crc);
-			// can we fix it?
-			if (fix_op.valid()) {
-				// make a copy of the broken message
-				Bits128 toRepair{ frame };
-				// and let the error table apply the fix
-				CRC::applyFixOp(fix_op, toRepair, 0);
-				// extract the address together with the CA bits
-				const auto icaoWithCA = ModeS::extractICAOWithCA_Long(toRepair);
-				// do we know this icao address? We are only asking there the list of trusted addresses
-				// using a not trusted address and repairing at the same time is too dangerous
-				const auto e = m_cache.findWithCA(icaoWithCA);
-
-				// if this plane is not known we are leaving this
-				if (!e.isValid())
-					return false;
-
-				if (m_cache.isTrusted(e)) {
-					// log that fixing the message was a success
-					logStats(Stats::DF17_REPAIR_SUCCESS);
-					// and keep the trusted entry alive
-					m_cache.markAsTrustedSeen(e);
-					// send the 112 bit message to the output
-					return sendFrameLongAligned(downlinkFormat, toRepair, e);
-				};				
-			}
-			// The address must belong to a trusted aircraft for a repair to be
-			// accepted at all, so test that first. maybeTrusted() is a single
-			// L1-resident load; this runs at every DF17 header position, where a
-			// full cache probe would be a memory stall.
-			const auto icaoBefore = ModeS::extractICAOWithCA_Long(frame);
-			if (m_cache.maybeTrusted(icaoBefore)
-					&& tryErasureRepairLong(streamIndex, downlinkFormat, frame, crc, icaoBefore))
-				return true;
-			logStats(Stats::DF17_REPAIR_FAILED);
 		}
+
+		// Extended Squitter: DF 17, 18, or 19 (crc == 0)
+		const Bits128 frame       = m_shiftRegisters.extractAlignedFrameLong(streamIndex);
+		const uint32_t icaoWithCA = ModeS::extractICAOWithCA_Long(frame);
+		logStats(Stats::DF17_GOOD_MESSAGE);
+
+		if (it.isValid()) {
+			if (df == 17)
+				m_cache.updateCA(it, icaoWithCA);
+
+			if (!m_cache.isTrusted(it))
+				it = m_cache.markAsTrustedSeen(it);
+
+			return sendFrameLongAligned(df, frame, it);
+		}
+
+		if (!Plausibility::checkICAO(icao)) {
+			//Log::debug("DemodCore") << "Trying to insert invalid icao from DF-17 " << std::hex << icao;
+			return false;
+		}
+		if (df == 17 && !Plausibility::checkDF17(frame)) {
+			//Log::debug("DemodCore") << "Trying to insert by wrong DF-17 message " << std::hex << icao;
+			return false;
+		}
+		// For DF 18/19, bits 5..7 are CF/AF (not CA), so store 24-bit icao without those bits
+		const uint32_t storedIcao = (df == 17) ? icaoWithCA : icao;
+		if (const auto created = m_cache.insertWithCA(storedIcao); created.isValid()) {
+			m_cache.markAsSeen(created);
+			m_cache.setBusyUntilUs(created, timeUs() + ModeS::LongFrameDurationUs);
+		}
+		return false;
+	}
+
+	/// @brief Handles damaged All-Call replies (DF 11 with crc >= 80):
+	///        strictly requires an already-trusted aircraft.
+	bool handleDamagedDF11(int streamIndex, CRC::crc_t crc) noexcept {
+		uint64_t frameShort = m_shiftRegisters.extractAlignedFrameShort(streamIndex);
+
+		// 1. 1-bit error correction table (24-bit ICAO lookup)
+		if (const auto fix_op = CRC::df11ErrorTable.lookup(crc); fix_op.valid()) {
+			CRC::applyFixOp(fix_op, frameShort, 0);
+			const uint32_t icao = ModeS::extractICAOWithCA_Short(frameShort) & ICAOTable::ICAOMask;
+			if (const auto e = m_cache.find(icao); e.isValid() && m_cache.isTrusted(e)) {
+				logStats(Stats::DF11_ICAO_CA_FOUND_1_BIT_FIX);
+				return sendFrameShortAligned(11, frameShort, e);
+			}
+			return false;
+		}
+
+		// 2. Uncorrectable syndrome: requires full 32-bit DF + CA + ICAO match before stripping PI
+		const uint32_t icaoWithCA = ModeS::extractICAOWithCA_Short(frameShort);
+		if (const auto e = m_cache.findWithCA(icaoWithCA); e.isValid() && m_cache.isTrusted(e)) {
+			return sendFrameShortAligned(11, frameShort ^ crc, e);
+		}
+
+		return false;
+	}
+
+	/// @brief Handles non-zero CRC Extended Squitter frames (DF 17, 18, 19)
+	///        via table error correction or confidence-guided erasure repair.
+	bool handleDamagedExtSquitter(int streamIndex, uint8_t df, CRC::crc_t crc) noexcept {
+		const Bits128 frame = m_shiftRegisters.extractAlignedFrameLong(streamIndex);
+		logStats(Stats::DF17_BAD_MESSAGE);
+
+		// 1. Syndrome table repair (e.g., 1-bit error correction)
+		if (const auto fix_op = CRC::df17ErrorTable.lookup(crc); fix_op.valid()) {
+			Bits128 toRepair{ frame };
+			CRC::applyFixOp(fix_op, toRepair, 0);
+
+			const uint32_t icao = ModeS::extractICAOWithCA_Long(toRepair) & ICAOTable::ICAOMask;
+			if (const auto e = m_cache.find(icao); e.isValid() && m_cache.isTrusted(e)) {
+				logStats(Stats::DF17_REPAIR_SUCCESS);
+				return sendFrameLongAligned(df, toRepair, e);
+			}
+		}
+
+		// 2. Erasure repair over least-confident bits (only if pre-repair address is trusted)
+		const uint32_t icaoBefore = ModeS::extractICAOWithCA_Long(frame) & ICAOTable::ICAOMask;
+		if (tryErasureRepairLong(streamIndex, df, frame, crc, icaoBefore))
+			return true;
+
+		logStats(Stats::DF17_REPAIR_FAILED);
 		return false;
 	}
 
 	/// @brief Repair a damaged extended squitter by solving for which of the
 	/// least confident bits were flipped. Acceptance is the same as the error
 	/// table path: the recovered address must be a trusted aircraft.
-	/// @return returns true if a message has been send to the output
-	bool tryErasureRepairLong(int streamIndex, const uint8_t& downlinkFormat,
-							  const Bits128& frame, CRC::crc_t crc, uint32_t icaoBefore) {
+	bool tryErasureRepairLong(int streamIndex, uint8_t downlinkFormat,
+							  const Bits128& frame, CRC::crc_t crc, uint32_t icaoBefore) noexcept {
 		if (m_confidenceFn == nullptr)
 			return false;
 
-		// maybeTrusted() can report a stale slot, so confirm against the table
-		const auto before = m_cache.findWithCA(icaoBefore);
+		const auto before = m_cache.find(icaoBefore);
 		if (!before.isValid() || !m_cache.isTrusted(before))
 			return false;
 
@@ -431,9 +409,6 @@ public:
 		if (!solution.solved)
 			return false;
 
-		// Real damage is a few bits; a spurious solve over this many
-		// candidates flips about half of them. The weight cap is what pays
-		// for the width of the candidate window.
 		if (__builtin_popcount(solution.mask) > ErasureRepair::MaxWeight)
 			return false;
 
@@ -447,162 +422,14 @@ public:
 		}
 
 		// repairing may have moved the address; it must still be trusted
-		const auto icaoWithCA = ModeS::extractICAOWithCA_Long(repaired);
-		const auto e = m_cache.findWithCA(icaoWithCA);
+		const uint32_t icaoAfter = ModeS::extractICAOWithCA_Long(repaired) & ICAOTable::ICAOMask;
+		const auto e = m_cache.find(icaoAfter);
 		if (!e.isValid() || !m_cache.isTrusted(e))
 			return false;
 
 		logStats(Stats::DF17_REPAIR_SUCCESS);
-		m_cache.markAsTrustedSeen(e);
 		return sendFrameLongAligned(downlinkFormat, repaired, e);
 	}
-
-	/// @brief Helper function for all-call replies (DF11) with a crc of zero. Either received correctly or repaired with 1-bit error correction
-	/// @return returns true if a message has been send to the output
-	bool handleDF11ShortMessageWithZeroCRC(int, const uint64_t& frameShort, bool repaired) {
-		const auto icaoWithCA = ModeS::extractICAOWithCA_Short(frameShort);
-		if ((icaoWithCA & 0xffffffu) == 0)
-			return false;
-		const auto e = m_cache.findWithCA(icaoWithCA);
-		
-		// if the plane is not in table,
-		if (!e.isValid()) {
-			// put it there, but make sure this is not some repaired msg and 
-			// that we are not resetting an existing entry with the same icao.
-			if (!repaired && !m_cache.find(icaoWithCA & 0xFFFFFF).isValid()) {
-				if (!Plausibility::checkICAO(icaoWithCA & 0xFFFFFF)) {
-					Log::debug("DemodCore") << "Trying to insert invalid icao from DF-11 " << std::hex << (icaoWithCA & 0xFFFFFF);
-					return false;
-				}
-				// insert and mark it as seen.
-				const auto it = m_cache.insertWithCA(icaoWithCA);
-				m_cache.markAsSeen(it);
-				m_cache.setLastSeenTimeUs(it, timeUs());
-			}
-			// we stop here and do not send the message
-			return false;
-		}
-
-		if (m_cache.isAlive(e)) {
-			// log that this message is a good message
-			// we consider this a valid message
-			m_cache.markAsSeen(e);
-			// and output the message
-			return sendFrameShortAligned(11, frameShort, e);
-		} 
-		m_cache.markAsSeen(e);
-		return false;
-	}
-
-	/// @brief This function handles all-call replies (downlink format 11).
-	/// @return returns true if a message has been send to the output
-	bool handleDF11ShortMessage(int streamIndex) {
-		auto frameShort = m_shiftRegisters.extractAlignedFrameShort(streamIndex);
-		const auto crc = m_shiftRegisters.getCRC_56(streamIndex);
-	
-		if (crc == 0) {
-			// A 24-bit CRC passes on noise about once per 16M candidate windows,
-			// and each such DF11 inserts an address that then licenses
-			// address-parity frames of its own. A new address gets in untrusted
-			// on the first sighting and becomes trusted on the second, like the
-			// DF17 door: noise never repeats a random address, an aircraft
-			// repeats all the time.
-			const auto icaoWithCA = ModeS::extractICAOWithCA_Short(frameShort);
-			if ((icaoWithCA & 0xffffffu) == 0)
-				return false;
-			const auto e = m_cache.findWithCA(icaoWithCA);
-			if (e.isValid() && m_cache.isTrusted(e)) {
-				// A trusted address can renew immediately. An untrusted entry
-				// still has to satisfy the minimum separation below.
-				m_cache.markAsTrustedSeen(e);
-				logStats(Stats::DF11_ICAO_CA_FOUND_GOOD_CRC);
-				return handleDF11ShortMessageWithZeroCRC(streamIndex, frameShort, false);
-			}
-			if (m_cache.confirmTrustCandidate(icaoWithCA)) {
-				// only a fresh insert needs screening; an existing untrusted
-				// entry was already screened when it was first inserted
-				if (!e.isValid() && !Plausibility::checkICAO(icaoWithCA & 0xFFFFFF)) {
-					Log::debug("DemodCore") << "Trying to insert invalid icao from DF-11 " << std::hex << (icaoWithCA & 0xFFFFFF);
-					return false;
-				}
-				const auto it = e.isValid() ? e : m_cache.insertWithCA(icaoWithCA);
-				m_cache.markAsTrustedSeen(it);
-				logStats(Stats::DF11_ICAO_CA_FOUND_GOOD_CRC);
-				return handleDF11ShortMessageWithZeroCRC(streamIndex, frameShort, false);
-			}
-			// first sighting: enter untrusted so the parity routes see the
-			// address, but emit nothing and leave the repairs locked
-			if (e.isValid()) {
-				m_cache.markAsSeen(e);
-			} else if (!m_cache.find(icaoWithCA & 0xFFFFFF).isValid()) {
-				if (!Plausibility::checkICAO(icaoWithCA & 0xFFFFFF)) {
-					Log::debug("DemodCore") << "Trying to insert invalid icao from DF-11 " << std::hex << (icaoWithCA & 0xFFFFFF);
-					return false;
-				}
-				const auto it = m_cache.insertWithCA(icaoWithCA);
-				m_cache.markAsSeen(it);
-			}
-			return false;
-		} else if (crc < 80) {
-			// PI is parity overlaid with the interrogator code (II/SI). Require
-			// a second, separate sighting before promoting an address.
-			const auto icaoWithCA = ModeS::extractICAOWithCA_Short(frameShort);
-			if ((icaoWithCA & 0xffffffu) == 0)
-				return false;
-			const auto e = m_cache.findWithCA(icaoWithCA);
-			if (!e.isValid() || !m_cache.isTrusted(e)) {
-				// PI is parity overlaid with the interrogator code (II/SI): the
-				// address is in the clear behind a small syndrome. One sighting
-				// proves nothing, noise draws addresses all the time; two
-				// sightings of the same address, even from different interrogators,
-				// are an aircraft. Mark it trusted, inserting it if needed; the
-				// confirming frame stays silent, like the first one, and the next
-				// reply emits.
-				if (!m_cache.confirmDF11Candidate(icaoWithCA))
-					return false;
-				// only a fresh insert needs screening; an existing untrusted
-				// entry was already screened when it was first inserted
-				if (!e.isValid() && !Plausibility::checkICAO(icaoWithCA & 0xFFFFFF)) {
-					Log::debug("DemodCore") << "Trying to insert invalid icao from DF-11 " << std::hex << (icaoWithCA & 0xFFFFFF);
-					return false;
-				}
-				const auto it = e.isValid() ? e : m_cache.insertWithCA(icaoWithCA);
-				m_cache.markAsTrustedSeen(it);
-				logStats(Stats::DF11_ICAO_CA_FOUND_GOOD_CRC);
-				return false;
-			}
-
-			logStats(Stats::DF11_ICAO_CA_FOUND_GOOD_CRC);
-			return handleDF11ShortMessageWithZeroCRC(streamIndex, frameShort ^ crc, false);
-		} else  {
-			// ask the 1 bit error correction table for short messages for help
-			const auto fix_op = CRC::df11ErrorTable.lookup(crc);
-			// can we fix it?
-			if (fix_op.valid()) {
-				// let the error table apply the fix
-				CRC::applyFixOp(fix_op, frameShort, 0);
-				logStats(Stats::DF11_ICAO_CA_FOUND_1_BIT_FIX);
-				// we are good now and proceed as with the normal zero crc case
-				return handleDF11ShortMessageWithZeroCRC(streamIndex, frameShort, true);
-			} else {
-				// the crc is not good and no repairs with the error table. We do now a dirty trick here.
-				// get the address including the CA field
-				const auto icaoWithCA = ModeS::extractICAOWithCA_Short(frameShort);
-				// look up the address in the trusted list
-				const auto e = m_cache.findWithCA(icaoWithCA);
-				// if it is there and we consider this as an active trusted transponder
-				if (e.isValid() && m_cache.isTrusted(e)) {
-					// Hence, we trust the address including the CA field. Downlink format is correct. 
-					// make sure to have this sender address in the list of known but not thrustworthy addresses
-					m_cache.markAsSeen(e);
-					// The only remaining data in this short message is the parity block. Fix it and output the message
-					return sendFrameShortAligned(11, frameShort ^ crc, e);
-				}
-			}
-		}
-		return false;
-	} 
-
 
 private:
 	const void* m_confidenceCtx = nullptr;
@@ -657,6 +484,15 @@ private:
 		
 		m_prevLongFrame = frameLong;
 		return false;
+	}
+
+	// checks if a plane us currently transmitting
+	[[nodiscard]] bool isDuplicateInTime(uint8_t downlinkFormat, ICAOTable::Iterator it) noexcept {
+    	if (timeUs() < m_cache.busyUntilUs(it)) {
+        	logStatsDup(downlinkFormat);
+        	return true;
+    	}
+    	return false;
 	}
 
 	
