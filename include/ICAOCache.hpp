@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
- * Copyright 2025 Martin Gronemann
+ * Copyright 2026 Martin Gronemann
  *
  * This file is part of stream1090 and is licensed under the GNU General
  * Public License v3.0. See the top-level LICENSE file for details.
@@ -186,8 +186,6 @@ public:
 		return created;
 	}
 
-
-
 	bool confirmDF11Candidate(uint32_t icaoWithCA) noexcept {
 		auto& candidate = m_df11Candidates[df11CandidateIndex(icaoWithCA)];
 		const auto age = m_df11Clock - candidate.firstSeen;
@@ -342,9 +340,23 @@ public:
 		return false;
 	}
 
-	MsgStatEntry& getMsgStatEntry(const Iterator& it) noexcept {
-		return m_msgStatTable[it.index()];
+	[[nodiscard]] uint64_t lastSeenTimeUs(Iterator it) const noexcept {
+		return m_msgStatTable[it.index()].last_time;
 	}
+
+	void setLastSeenTimeUs(Iterator it, uint64_t timeUs) noexcept {
+		m_msgStatTable[it.index()].last_time = timeUs;
+	}
+
+	[[nodiscard]] uint64_t busyUntilUs(Iterator it) const noexcept {
+		return m_msgStatTable[it.index()].last_time;
+	}
+
+	void setBusyUntilUs(Iterator it, uint64_t endTimeUs) noexcept {
+		m_msgStatTable[it.index()].last_time = endTimeUs;
+	}
+
+
 private:
 	struct RejectedFrameCandidate {
 		uint64_t high { 0 };

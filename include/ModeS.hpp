@@ -21,6 +21,10 @@
 #include <cstdint>
 
 namespace ModeS {
+	constexpr uint32_t PreambleDurationUs   = 8;
+	constexpr uint32_t ShortFrameDurationUs = PreambleDurationUs + 56;  // 64 us
+	constexpr uint32_t LongFrameDurationUs  = PreambleDurationUs + 112; // 120 us
+
 	// Returns true iff df is in {0, 4, 5} (56-bit Address/Parity formats)
 	[[nodiscard]] inline constexpr bool isShortAddressParityDF(uint8_t df) noexcept {
 		constexpr uint32_t Mask = (1u << 0) | (1u << 4) | (1u << 5); // 0x00000031u

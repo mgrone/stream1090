@@ -89,7 +89,12 @@ public:
 	#endif
 	}
 
-	void shiftInNewBits(uint32_t* cmp) {
+	// returns the current time in us (1MHz)
+	[[nodiscard]] uint64_t timeUs() const noexcept {
+		return m_currTimeUs;
+	}
+
+	void shiftInNewBits(uint32_t* cmp) noexcept {
 		// the shift registers tell us which streams ended up on a downlink
 		// format we handle. That is a rare event, so most calls leave here
 		// without touching the dispatcher at all.
@@ -108,6 +113,8 @@ public:
 		}
 		// advance time
 		m_currTime = baseTime + NumStreams;
+		// advance the 1us counter
+		m_currTimeUs++;
 		// and log that we did one iteration at 1 MHz
 		logStats(Stats::NUM_ITERATIONS);
 	}
@@ -129,7 +136,13 @@ public:
 		// 1. Address-Parity formats: DF in {0, 4, 5, 16, 20, 21}
 		if (ModeS::isAddressParityDF(df)) {
 			if (crc != 0) {
+				// The only way we can deal with AP messages is when the icao
+				// is known and trusted. If that is not the case we bail out early
 				if (const auto it = m_cache.find(crc); it.isTrusted()) [[unlikely]] {
+					// If the plane is currently transmitting, we don't have to continue
+					if (isDuplicateInTime(df, it))
+						return false;
+					// We are good, dispatch to the corresponding function 
 					return (df < 16)
 						? handleAcasSurvShortMessage(streamIndex, df, crc, it)
 						: handleAcasCommBLongMessage(streamIndex, df, crc, it);
@@ -139,6 +152,20 @@ public:
 		}
 
 		// 2. Explicit-ICAO formats (guaranteed DF in {11, 17, 18, 19}):
+		// On clean CRC == 0 frames, extractICAO() is uncorrupted so we can drop
+		// time-duplicates before extracting full frames or running checks.
+		if (crc == 0) {
+			// we only extract the icao hex field from the shift register.
+			// Note that this can be done without knowing if this is DF-11 and DF-17
+			const uint32_t icao = m_shiftRegisters.extractICAO(streamIndex);
+			// Safety check
+			if (icao == 0)
+				return false;
+			// If we know the aircraft, but it is currently transmitting, we bail out early
+			if (const auto it = m_cache.find(icao); it.isValid() && isDuplicateInTime(df, it))
+				return false;
+		}
+
 		if (df == 11) {
 			return handleDF11ShortMessage(streamIndex);
 		}
@@ -146,116 +173,103 @@ public:
 		return handleExtSquitterLongMessage(streamIndex, df);
 	}
 
+	// checks if a plane us currently transmitting
+	[[nodiscard]] bool isDuplicateInTime(uint8_t downlinkFormat, ICAOTable::Iterator it) noexcept {
+    	if (timeUs() < m_cache.busyUntilUs(it)) {
+        	logStatsDup(downlinkFormat);
+        	return true;
+    	}
+    	return false;
+	}
 
-	bool sendFrameLongAligned(int,
-							  const uint8_t downlinkFormat, 
-							  CRC::crc_t crc,
-							  const Bits128& frame, 
-							  const ICAOTable::Iterator& it) {
-		auto& e = m_cache.getMsgStatEntry(it);
-		static constexpr uint64_t DUP_WINDOW_TICKS = 30 * NumStreams;
-		if ((m_currTime - e.last_time) < DUP_WINDOW_TICKS) {
-		    e.last_time = m_currTime;
-    		logStatsDup(downlinkFormat);
-    		return false;
-		}
-
-		// Address-parity frames (DF16/20/21) carry no checkable CRC: they name
-		// their address in the parity field, so a noise frame can claim any
-		// address in the table without ever clearing a CRC. Trust is
-		// repetition-based: only addresses that earned it through a second
-		// sighting may emit here. DF17/18 reach here with a checkable CRC;
-		// their address earned trust at the door or before.
-		if (!m_cache.isTrusted(it))
-			return false;
+	/// @brief Handler for long ACAS (16) and Comm-B messages (20, 21)
+	/// @return returns true if a message has been sent to the output
+	bool handleAcasCommBLongMessage(int streamIndex, uint8_t downlinkFormat, CRC::crc_t icao, ICAOTable::Iterator it) noexcept {
+		// at this point we can assume that icao is valid and trusted
+		const auto frame = m_shiftRegisters.extractAlignedFrameLong(streamIndex);
 
 		if ((downlinkFormat == 20) || (downlinkFormat == 16)) {
 			const auto alt_bits = ModeS::extractSquawkAlt_Long(frame);
 			const auto alt = ModeS::decodeAltitude(alt_bits);
-			const bool altitudeAccepted = alt
-				&& m_cache.checkAltitude(it, *alt);
+			const bool altitudeAccepted = alt && m_cache.checkAltitude(it, *alt);
 			if (!altitudeAccepted
-					&& !m_cache.confirmRejectedLong(crc, frame.high(), frame.low())) {
+					&& !m_cache.confirmRejectedLong(icao, frame.high(), frame.low())) {
 				return false;
 			}
-			m_cache.markAsSeen(it);
-		}
-		
-		if (downlinkFormat == 21) {
+		} else {
+			// downlinkFormat == 21
 			const auto sqwk = ModeS::extractSquawkAlt_Long(frame);
 			if (!m_cache.checkSquawk(it, sqwk)
-					&& !m_cache.confirmRejectedLong(crc, frame.high(), frame.low()))
+					&& !m_cache.confirmRejectedLong(icao, frame.high(), frame.low())) {
 				return false;
-			m_cache.markAsSeen(it);
+			}
 		}
 
-		// the frame passed every check, so its address stays trusted
-		m_cache.markAsTrustedSeen(it);
-		logStatsSent(downlinkFormat);
-		e.last_time = m_currTime;		
-		m_messageHandler.handleLong(m_currTime, frame);
-		return true;
+		logStats(Stats::COMM_B_GOOD_MESSAGE);
+		return sendFrameLongAligned(downlinkFormat, frame, it);
 	}
 
-	bool sendFrameShortAligned(int, const uint8_t downlinkFormat, CRC::crc_t crc, const uint64_t& frameShort, const ICAOTable::Iterator& it) {
-		auto& e = m_cache.getMsgStatEntry(it);
-		static constexpr uint64_t DUP_WINDOW_TICKS = 30 * NumStreams;
-		if ((m_currTime - e.last_time) < DUP_WINDOW_TICKS) {
-		    e.last_time = m_currTime;
-    		logStatsDup(downlinkFormat);
-    		return false;
-		}
-
-		// DF0/4/5 recover the address from the parity and DF11 carries it in
-		// the clear, so a noise frame can claim any address in the table
-		// without ever clearing a CRC. Trust is repetition-based: only
-		// addresses that earned it through a second sighting may emit here.
-		if (!m_cache.isTrusted(it))
-			return false;
+	/// @brief Handler for downlink formats 0 (short ACAS), 4 (altitude), and 5 (identity)
+	/// @return returns true if a message has been sent to the output
+	bool handleAcasSurvShortMessage(int streamIndex, uint8_t downlinkFormat, CRC::crc_t icao, ICAOTable::Iterator it) noexcept {
+		// at this point we can assume that icao is valid and trusted
+		const auto frameShort = m_shiftRegisters.extractAlignedFrameShort(streamIndex);
 
 		if ((downlinkFormat == 4) || (downlinkFormat == 0)) {
 			const auto alt_bits = ModeS::extractSquawkAlt_Short(frameShort);
 			const auto alt = ModeS::decodeAltitude(alt_bits);
-			const bool altitudeAccepted = alt
-				&& m_cache.checkAltitude(it, *alt);
+			const bool altitudeAccepted = alt && m_cache.checkAltitude(it, *alt);
 			if (!altitudeAccepted
-					&& !m_cache.confirmRejectedShort(crc, frameShort)) {
+					&& !m_cache.confirmRejectedShort(icao, frameShort)) {
 				return false;
 			}
-			m_cache.markAsSeen(it);
-		}
-
-		if (downlinkFormat == 5) {
+		} else {
+			// downlinkFormat == 5
 			const auto sqwk = ModeS::extractSquawkAlt_Short(frameShort);
 			if (!m_cache.checkSquawk(it, sqwk)
-					&& !m_cache.confirmRejectedShort(crc, frameShort))
+					&& !m_cache.confirmRejectedShort(icao, frameShort)) {
 				return false;
-			m_cache.markAsSeen(it);
+			}
 		}
+
+		logStats(Stats::ACAS_SURV_GOOD_MESSAGE);
+		return sendFrameShortAligned(downlinkFormat, frameShort, it);
+	}
+
+	bool sendFrameLongAligned(uint8_t downlinkFormat, const Bits128& frame, ICAOTable::Iterator it) noexcept {
+		// check if we already transmitting right now
+		if (isDuplicateInTime(downlinkFormat, it)) {
+			return false;
+		}
+
+		if (!m_cache.isTrusted(it))
+			return false;
 
 		// the frame passed every check, so its address stays trusted
 		m_cache.markAsTrustedSeen(it);
 		logStatsSent(downlinkFormat);
-		e.last_time = m_currTime;
+		m_cache.setBusyUntilUs(it, timeUs() + ModeS::LongFrameDurationUs);
+		m_messageHandler.handleLong(m_currTime, frame);
+		return true;
+	}
+
+	bool sendFrameShortAligned(uint8_t downlinkFormat, uint64_t frameShort, ICAOTable::Iterator it) noexcept {
+		// check if we already transmitting right now
+		if (isDuplicateInTime(downlinkFormat, it)) {
+			return false;
+		}
+
+		if (!m_cache.isTrusted(it))
+			return false;
+
+		// the frame passed every check, so its address stays trusted
+		m_cache.markAsTrustedSeen(it);
+		logStatsSent(downlinkFormat);
+		m_cache.setBusyUntilUs(it, timeUs() + ModeS::ShortFrameDurationUs);
 		m_messageHandler.handleShort(m_currTime, frameShort);
 		return true;
 	}
 
-	bool phaseDupCheckShort(const uint64_t& frameShort) noexcept {
-		if (frameShort == m_prevShortFrame)
-			return true;
-		
-		m_prevShortFrame = frameShort;
-		return false;
-	}
-
-	bool phaseDupCheckLong(const Bits128& frameLong) noexcept {
-		if (frameLong == m_prevLongFrame)
-			return true;
-		
-		m_prevLongFrame = frameLong;
-		return false;
-	}
 
 	/// @brief Handler for the extended squitter messages
 	/// @return returns true if a message has been send to the output
@@ -294,7 +308,7 @@ public:
 			if (e.isValid() && m_cache.isTrusted(e)) {
 				m_cache.markAsTrustedSeen(e);
 				// and send the 112 bit message to the output
-				return sendFrameLongAligned(streamIndex, downlinkFormat, crc, frame, e);
+				return sendFrameLongAligned(downlinkFormat, frame, e);
 			}
 
 			// A frame that only reads crc==0 because of the DF19->17 guess is a
@@ -332,7 +346,7 @@ public:
 			const auto it = e.isValid() ? e : m_cache.insertWithCA(icaoWithCA);
 			if (confirmed) {
 				m_cache.markAsTrustedSeen(it);
-				return sendFrameLongAligned(streamIndex, downlinkFormat, crc, frame, it);
+				return sendFrameLongAligned(downlinkFormat, frame, it);
 			}
 			m_cache.markAsSeen(it);
 			return false;
@@ -363,7 +377,7 @@ public:
 					// and keep the trusted entry alive
 					m_cache.markAsTrustedSeen(e);
 					// send the 112 bit message to the output
-					return sendFrameLongAligned(streamIndex, downlinkFormat, crc, toRepair, e);
+					return sendFrameLongAligned(downlinkFormat, toRepair, e);
 				};				
 			}
 			// The address must belong to a trusted aircraft for a repair to be
@@ -440,28 +454,12 @@ public:
 
 		logStats(Stats::DF17_REPAIR_SUCCESS);
 		m_cache.markAsTrustedSeen(e);
-		return sendFrameLongAligned(streamIndex, downlinkFormat, crc, repaired, e);
-	}
-
-	/// @brief Handler for long ACAS and Comm-B messages
-	/// @return returns true if a message has been sent to the output
-	bool handleAcasCommBLongMessage(int streamIndex, uint8_t downlinkFormat, CRC::crc_t icao, ICAOTable::Iterator it) noexcept {
-		const auto frame = m_shiftRegisters.extractAlignedFrameLong(streamIndex);
-		logStats(Stats::COMM_B_GOOD_MESSAGE);
-		return sendFrameLongAligned(streamIndex, downlinkFormat, icao, frame, it);
-	}
-
-	/// @brief Handler for downlink formats 0 (short ACAS), 4 (altitude), and 5 (identity)
-	/// @return returns true if a message has been sent to the output
-	bool handleAcasSurvShortMessage(int streamIndex, uint8_t downlinkFormat, CRC::crc_t icao, ICAOTable::Iterator it) noexcept {
-		const auto frameShort = m_shiftRegisters.extractAlignedFrameShort(streamIndex);
-		logStats(Stats::ACAS_SURV_GOOD_MESSAGE);
-		return sendFrameShortAligned(streamIndex, downlinkFormat, icao, frameShort, it);
+		return sendFrameLongAligned(downlinkFormat, repaired, e);
 	}
 
 	/// @brief Helper function for all-call replies (DF11) with a crc of zero. Either received correctly or repaired with 1-bit error correction
 	/// @return returns true if a message has been send to the output
-	bool handleDF11ShortMessageWithZeroCRC(int streamIndex, const uint64_t& frameShort, bool repaired) {
+	bool handleDF11ShortMessageWithZeroCRC(int, const uint64_t& frameShort, bool repaired) {
 		const auto icaoWithCA = ModeS::extractICAOWithCA_Short(frameShort);
 		if ((icaoWithCA & 0xffffffu) == 0)
 			return false;
@@ -479,7 +477,7 @@ public:
 				// insert and mark it as seen.
 				const auto it = m_cache.insertWithCA(icaoWithCA);
 				m_cache.markAsSeen(it);
-				m_cache.getMsgStatEntry(it).last_time = m_currTime;
+				m_cache.setLastSeenTimeUs(it, timeUs());
 			}
 			// we stop here and do not send the message
 			return false;
@@ -490,7 +488,7 @@ public:
 			// we consider this a valid message
 			m_cache.markAsSeen(e);
 			// and output the message
-			return sendFrameShortAligned(streamIndex, 11, 0, frameShort, e);
+			return sendFrameShortAligned(11, frameShort, e);
 		} 
 		m_cache.markAsSeen(e);
 		return false;
@@ -598,7 +596,7 @@ public:
 					// make sure to have this sender address in the list of known but not thrustworthy addresses
 					m_cache.markAsSeen(e);
 					// The only remaining data in this short message is the parity block. Fix it and output the message
-					return sendFrameShortAligned(streamIndex, 11, 0, frameShort ^ crc, e);
+					return sendFrameShortAligned(11, frameShort ^ crc, e);
 				}
 			}
 		}
@@ -644,6 +642,23 @@ private:
 	static constexpr uint64_t secondsToNumSamples(float secs) {
 		return (samplesPerSecond() * secs);
 	}
+
+	bool phaseDupCheckShort(const uint64_t& frameShort) noexcept {
+		if (frameShort == m_prevShortFrame)
+			return true;
+		
+		m_prevShortFrame = frameShort;
+		return false;
+	}
+
+	bool phaseDupCheckLong(const Bits128& frameLong) noexcept {
+		if (frameLong == m_prevLongFrame)
+			return true;
+		
+		m_prevLongFrame = frameLong;
+		return false;
+	}
+
 	
 	// while dealing with a single stream, this holds a copy of the frame
 	// from the previous stream  
@@ -661,7 +676,10 @@ private:
 	
 	// the current time measured in samples.
 	uint64_t m_currTime{ 0 };
-	
+
+	// the current time measured in iterations (1MHz).
+	uint64_t m_currTimeUs{ 0 };
+
 	// the shift registers for the bits
 	ShiftRegisters<NumStreams> m_shiftRegisters;
 
