@@ -117,20 +117,22 @@ public:
 		const auto df  = m_shiftRegisters.getDF(streamIndex);
 		const auto crc = m_shiftRegisters.getCRC(streamIndex);
 
+		// Phase duplicate suppression across oversampled streams (short: DF < 16, long: DF >= 16)
+		if (df < 16) {
+			if (phaseDupCheckShort(m_shiftRegisters.extractAlignedFrameShort(streamIndex)))
+				return false;
+		} else {
+			if (phaseDupCheckLong(m_shiftRegisters.extractAlignedFrameLong(streamIndex)))
+				return false;
+		}
+
 		// 1. Address-Parity formats: DF in {0, 4, 5, 16, 20, 21}
 		if (ModeS::isAddressParityDF(df)) {
-			const bool isShort = (df < 16);
-
 			if (crc != 0 && m_cache.contains(crc)) [[unlikely]] {
-				return isShort
+				return (df < 16)
 					? handleAcasSurvShortMessage(streamIndex, df)
 					: handleAcasCommBLongMessage(streamIndex, df);
 			}
-
-			if (isShort)
-				phaseDupCheckShort(m_shiftRegisters.extractAlignedFrameShort(streamIndex));
-			else
-				phaseDupCheckLong(m_shiftRegisters.extractAlignedFrameLong(streamIndex));
 			return false;
 		}
 
@@ -141,7 +143,6 @@ public:
 
 		return handleExtSquitterLongMessage(streamIndex, df);
 	}
-
 
 	bool sendFrameLongAligned(int,
 							  const uint8_t downlinkFormat, 
@@ -253,37 +254,10 @@ public:
 		return false;
 	}
 
-	/// Reject address-parity candidates whose syndrome is not a cached address
-	/// before entering the dispatcher. Keep the phase deduplication state in
-	/// step exactly as the corresponding handler would have done.
-	bool addressParityRejects(uint32_t streamIndex) noexcept {
-		const auto df = m_shiftRegisters.getDF(streamIndex);
-		const bool isShort = ModeS::isShortAddressParityDF(df);
-		const bool isLong  = ModeS::isLongAddressParityDF(df);
-		if (!isShort && !isLong)
-			return false;
-
-		const CRC::crc_t syndrome = isShort
-			? m_shiftRegisters.getCRC_56(streamIndex)
-			: m_shiftRegisters.getCRC_112(streamIndex);
-		if (syndrome != 0 && m_cache.contains(syndrome))
-			return false;
-
-		if (isShort)
-			phaseDupCheckShort(m_shiftRegisters.extractAlignedFrameShort(streamIndex));
-		else
-			phaseDupCheckLong(m_shiftRegisters.extractAlignedFrameLong(streamIndex));
-		return true;
-	}
-
 	/// @brief Handler for the extended squitter messages
 	/// @return returns true if a message has been send to the output
 	bool handleExtSquitterLongMessage(int streamIndex, uint8_t downlinkFormat) {
 		auto frame = m_shiftRegisters.extractAlignedFrameLong(streamIndex);
-
-		if (phaseDupCheckLong(frame))
-			return false;
-
 		auto crc = m_shiftRegisters.getCRC_112(streamIndex);
 
 		// A frame that only reaches crc==0 by way of the DF19->17 guess below
@@ -470,10 +444,6 @@ public:
 	/// @return returns true if a message has been send to the output
 	bool handleAcasCommBLongMessage(int streamIndex, const uint8_t& downlinkFormat) {
 		auto frame = m_shiftRegisters.extractAlignedFrameLong(streamIndex);
-
-		if (phaseDupCheckLong(frame))
-			return false;
-
 		auto crc = m_shiftRegisters.getCRC_112(streamIndex);
 		// a valid message has the icao overlaid, i.e., check if crc corresponds to 
 		// a known, active and trusted address
@@ -496,10 +466,6 @@ public:
 	bool handleAcasSurvShortMessage(int streamIndex, const uint8_t& downlinkFormat) {
 		// get the short message frame
 		const auto frameShort = m_shiftRegisters.extractAlignedFrameShort(streamIndex);
-		// first check if we have seen this in the previous stream
-		if (phaseDupCheckShort(frameShort))
-			return false;
-
 		const auto crc = m_shiftRegisters.getCRC_56(streamIndex);
 
 		if (crc ==  0)
@@ -559,10 +525,6 @@ public:
 	/// @return returns true if a message has been send to the output
 	bool handleDF11ShortMessage(int streamIndex) {
 		auto frameShort = m_shiftRegisters.extractAlignedFrameShort(streamIndex);
-
-		if (phaseDupCheckShort(frameShort))
-			return false;
-
 		const auto crc = m_shiftRegisters.getCRC_56(streamIndex);
 	
 		if (crc == 0) {
