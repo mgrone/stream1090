@@ -134,7 +134,9 @@ public:
 		// 1. Address-Parity formats: DF in {0, 4, 5, 16, 20, 21}
 		if (ModeS::isAddressParityDF(df)) {
 			if (crc != 0) {
-				if (const auto it = m_cache.find(crc); it.isTrusted()) [[unlikely]] {
+				// we let also not trusted messages through so they can update altitude and identity
+				// but they will not be emitted.
+				if (const auto it = m_cache.find(crc); it.isValid()) [[unlikely]] {
 					if (isDuplicateInTime(df, it))
 						return false;
 
@@ -171,7 +173,7 @@ public:
 	/// @brief Handler for long ACAS (16) and Comm-B messages (20, 21)
 	/// @return returns true if a message has been sent to the output
 	bool handleAcasCommBLongMessage(int streamIndex, uint8_t downlinkFormat, ICAOTable::Iterator it) noexcept {
-		// at this point we can assume that icao is valid and trusted
+		// at this point we can assume that icao is valid
 		const auto frame = m_shiftRegisters.extractAlignedFrameLong(streamIndex);
 
 		if ((downlinkFormat == 20) || (downlinkFormat == 16)) {
@@ -191,6 +193,8 @@ public:
 			}
 		}
 
+		if (!it.isTrusted())
+			return false;
 		Stats::log(Stats::Event::COMM_B_GOOD_MESSAGE);
 		return sendFrameLongAligned(downlinkFormat, frame, it);
 	}
@@ -198,7 +202,7 @@ public:
 	/// @brief Handler for downlink formats 0 (short ACAS), 4 (altitude), and 5 (identity)
 	/// @return returns true if a message has been sent to the output
 	bool handleAcasSurvShortMessage(int streamIndex, uint8_t downlinkFormat, ICAOTable::Iterator it) noexcept {
-		// at this point we can assume that icao is valid and trusted
+		// at this point we can assume that icao is valid
 		const auto frameShort = m_shiftRegisters.extractAlignedFrameShort(streamIndex);
 
 		if ((downlinkFormat == 4) || (downlinkFormat == 0)) {
@@ -217,7 +221,7 @@ public:
 				return false;
 			}
 		}
-
+			
 		Stats::log(Stats::Event::ACAS_SURV_GOOD_MESSAGE);
 		return sendFrameShortAligned(downlinkFormat, frameShort, it);
 	}
@@ -227,9 +231,6 @@ public:
 		if (isDuplicateInTime(downlinkFormat, it)) {
 			return false;
 		}
-
-		if (!m_cache.isTrusted(it))
-			return false;
 
 		// the frame passed every check, so its address stays trusted
 		m_cache.markAsTrustedSeen(it);
@@ -268,6 +269,8 @@ public:
 				if (crc == 0)
 					m_cache.updateCA(it, icaoWithCA);
 
+				// Promote the entry from Tier-1 to Tier-2 (trusted)
+				// Note that crc < 80 so PI overlaid CRCs are able to promote
 				if (!m_cache.isTrusted(it))
 					it = m_cache.markAsTrustedSeen(it);
 
@@ -279,6 +282,7 @@ public:
 				return false;
 			}
 
+			// Add the hex to Tier-1
 			if (const auto created = m_cache.insertWithCA(icaoWithCA); created.isValid()) {
 				const uint8_t initialTtl = (crc == 0) ? ICAOTable::TTL_not_trusted : 2;
 				m_cache.markAsSeen(created, initialTtl);
@@ -298,6 +302,7 @@ public:
 			if (df == 17)
 				m_cache.updateCA(it, icaoWithCA);
 
+			// Promote the entry from Tier-1 to Tier-2 (trusted)
 			if (!m_cache.isTrusted(it))
 				it = m_cache.markAsTrustedSeen(it);
 
@@ -312,6 +317,7 @@ public:
 		}
 		// For DF 18/19, bits 5..7 are CF/AF (not CA), so store 24-bit icao without those bits
 		const uint32_t storedIcao = (df == 17) ? icaoWithCA : icao;
+		// Add the hex to Tier-1
 		if (const auto created = m_cache.insertWithCA(storedIcao); created.isValid()) {
 			m_cache.markAsSeen(created);
 			m_cache.setBusyUntilUs(created, timeUs() + ModeS::LongFrameDurationUs);
