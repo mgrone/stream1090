@@ -179,25 +179,22 @@ public:
 		if ((downlinkFormat == 20) || (downlinkFormat == 16)) {
 			const auto alt_bits = ModeS::extractSquawkAlt_Long(frame);
 			const auto alt = ModeS::decodeAltitude(alt_bits);
-			const bool altitudeAccepted = alt && m_cache.checkAltitude(it, *alt);
-			if (!altitudeAccepted
-					&& !m_cache.confirmRejectedLong(it, frame.high(), frame.low())) {
+			if (!alt || !m_cache.checkAltitude(it, *alt, timeUs()))
 				return false;
-			}
 		} else {
 			// downlinkFormat == 21
 			const auto sqwk = ModeS::extractSquawkAlt_Long(frame);
-			if (!m_cache.checkSquawk(it, sqwk)
-					&& !m_cache.confirmRejectedLong(it, frame.high(), frame.low())) {
+			if (!m_cache.checkSquawk(it, sqwk, timeUs()))
 				return false;
-			}
 		}
 
 		if (!it.isTrusted())
 			return false;
+
 		Stats::log(Stats::Event::COMM_B_GOOD_MESSAGE);
 		return sendFrameLongAligned(downlinkFormat, frame, it);
 	}
+
 
 	/// @brief Handler for downlink formats 0 (short ACAS), 4 (altitude), and 5 (identity)
 	/// @return returns true if a message has been sent to the output
@@ -208,19 +205,17 @@ public:
 		if ((downlinkFormat == 4) || (downlinkFormat == 0)) {
 			const auto alt_bits = ModeS::extractSquawkAlt_Short(frameShort);
 			const auto alt = ModeS::decodeAltitude(alt_bits);
-			const bool altitudeAccepted = alt && m_cache.checkAltitude(it, *alt);
-			if (!altitudeAccepted
-					&& !m_cache.confirmRejectedShort(it, frameShort)) {
+			if (!alt || !m_cache.checkAltitude(it, *alt, timeUs()))
 				return false;
-			}
 		} else {
 			// downlinkFormat == 5
 			const auto sqwk = ModeS::extractSquawkAlt_Short(frameShort);
-			if (!m_cache.checkSquawk(it, sqwk)
-					&& !m_cache.confirmRejectedShort(it, frameShort)) {
+			if (!m_cache.checkSquawk(it, sqwk, timeUs()))
 				return false;
-			}
 		}
+
+		if (!it.isTrusted())
+			return false;
 			
 		Stats::log(Stats::Event::ACAS_SURV_GOOD_MESSAGE);
 		return sendFrameShortAligned(downlinkFormat, frameShort, it);
