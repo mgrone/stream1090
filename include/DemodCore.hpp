@@ -30,11 +30,8 @@ public:
 	}
 
 	~DemodCore() {
-		#if defined(STATS_ENABLED) && STATS_ENABLED
-		#if defined(STATS_END_ONLY) && STATS_END_ONLY
-			Stats::printStatsOnExit(m_statsLog, std::cerr);
-		#endif
-		#endif
+		if constexpr (GlobalOptions::StatsAtTheEndOnly)
+			Stats::printOnExit(std::cerr);
 	}
 
 	// This is the main entry function called by the SampleStream. 
@@ -116,7 +113,7 @@ public:
 		// advance the 1us counter
 		m_currTimeUs++;
 		// and log that we did one iteration at 1 MHz
-		logStats(Stats::NUM_ITERATIONS);
+		Stats::log(Stats::Event::NUM_ITERATIONS);
 	}
 
 	// Dispatcher function for handling messages based on the downlink format
@@ -193,7 +190,7 @@ public:
 			}
 		}
 
-		logStats(Stats::COMM_B_GOOD_MESSAGE);
+		Stats::log(Stats::Event::COMM_B_GOOD_MESSAGE);
 		return sendFrameLongAligned(downlinkFormat, frame, it);
 	}
 
@@ -220,7 +217,7 @@ public:
 			}
 		}
 
-		logStats(Stats::ACAS_SURV_GOOD_MESSAGE);
+		Stats::log(Stats::Event::ACAS_SURV_GOOD_MESSAGE);
 		return sendFrameShortAligned(downlinkFormat, frameShort, it);
 	}
 
@@ -235,7 +232,7 @@ public:
 
 		// the frame passed every check, so its address stays trusted
 		m_cache.markAsTrustedSeen(it);
-		logStatsSent(downlinkFormat);
+		Stats::logSent(downlinkFormat);
 		m_cache.setBusyUntilUs(it, timeUs() + ModeS::LongFrameDurationUs);
 		m_messageHandler.handleLong(m_currTime, frame);
 		return true;
@@ -252,7 +249,7 @@ public:
 
 		// the frame passed every check, so its address stays trusted
 		m_cache.markAsTrustedSeen(it);
-		logStatsSent(downlinkFormat);
+		Stats::logSent(downlinkFormat);
 		m_cache.setBusyUntilUs(it, timeUs() + ModeS::ShortFrameDurationUs);
 		m_messageHandler.handleShort(m_currTime, frameShort);
 		return true;
@@ -273,12 +270,11 @@ public:
 				if (!m_cache.isTrusted(it))
 					it = m_cache.markAsTrustedSeen(it);
 
-				logStats(Stats::DF11_ICAO_CA_FOUND_GOOD_CRC);
+				Stats::log(Stats::Event::DF11_GOOD_CRC);
 				return sendFrameShortAligned(11, frameShort, it);
 			}
 
 			if (!Plausibility::checkICAO(icao) || !Plausibility::checkDF11(frameShort)) {
-				//Log::debug("DemodCore") << "Trying to insert invalid icao from DF-11 " << std::hex << icao;
 				return false;
 			}
 
@@ -295,7 +291,7 @@ public:
 		// Extended Squitter: DF 17, 18, or 19 (crc == 0)
 		const Bits128 frame       = m_shiftRegisters.extractAlignedFrameLong(streamIndex);
 		const uint32_t icaoWithCA = ModeS::extractICAOWithCA_Long(frame);
-		logStats(Stats::DF17_GOOD_MESSAGE);
+		Stats::log(Stats::Event::DF17_GOOD_MESSAGE);
 
 		if (it.isValid()) {
 			if (df == 17)
@@ -308,11 +304,9 @@ public:
 		}
 
 		if (!Plausibility::checkICAO(icao)) {
-			//Log::debug("DemodCore") << "Trying to insert invalid icao from DF-17 " << std::hex << icao;
 			return false;
 		}
 		if (df == 17 && !Plausibility::checkDF17(frame)) {
-			//Log::debug("DemodCore") << "Trying to insert by wrong DF-17 message " << std::hex << icao;
 			return false;
 		}
 		// For DF 18/19, bits 5..7 are CF/AF (not CA), so store 24-bit icao without those bits
@@ -334,7 +328,7 @@ public:
 			CRC::applyFixOp(fix_op, frameShort, 0);
 			const uint32_t icao = ModeS::extractICAOWithCA_Short(frameShort) & ICAOTable::ICAOMask;
 			if (const auto e = m_cache.find(icao); e.isValid() && m_cache.isTrusted(e)) {
-				logStats(Stats::DF11_ICAO_CA_FOUND_1_BIT_FIX);
+				Stats::log(Stats::Event::DF11_1_BIT_FIX);
 				return sendFrameShortAligned(11, frameShort, e);
 			}
 			return false;
@@ -353,7 +347,7 @@ public:
 	///        via table error correction or confidence-guided erasure repair.
 	bool handleDamagedExtSquitter(int streamIndex, uint8_t df, CRC::crc_t crc) noexcept {
 		const Bits128 frame = m_shiftRegisters.extractAlignedFrameLong(streamIndex);
-		logStats(Stats::DF17_BAD_MESSAGE);
+		Stats::log(Stats::Event::DF17_BAD_MESSAGE);
 
 		// 1. Syndrome table repair (e.g., 1-bit error correction)
 		if (const auto fix_op = CRC::df17ErrorTable.lookup(crc); fix_op.valid()) {
@@ -362,7 +356,7 @@ public:
 
 			const uint32_t icao = ModeS::extractICAOWithCA_Long(toRepair) & ICAOTable::ICAOMask;
 			if (const auto e = m_cache.find(icao); e.isValid() && m_cache.isTrusted(e)) {
-				logStats(Stats::DF17_REPAIR_SUCCESS);
+				Stats::log(Stats::Event::DF17_REPAIR_SUCCESS);
 				return sendFrameLongAligned(df, toRepair, e);
 			}
 		}
@@ -372,7 +366,7 @@ public:
 		if (tryErasureRepairLong(streamIndex, df, frame, crc, icaoBefore))
 			return true;
 
-		logStats(Stats::DF17_REPAIR_FAILED);
+		Stats::log(Stats::Event::DF17_REPAIR_FAILED);
 		return false;
 	}
 
@@ -430,7 +424,7 @@ public:
 		if (!e.isValid() || !m_cache.isTrusted(e))
 			return false;
 
-		logStats(Stats::DF17_REPAIR_SUCCESS);
+		Stats::log(Stats::Event::DF17_REPAIR_SUCCESS);
 		return sendFrameLongAligned(downlinkFormat, repaired, e);
 	}
 
@@ -442,29 +436,6 @@ private:
 	const void* m_snrCtx = nullptr;
 	SnrFn m_snrFn = nullptr;
 
-
-#if defined(STATS_ENABLED) && STATS_ENABLED
-	Stats::StatsLog m_statsLog;
-	void logStats(Stats::EventType evt) {
-		m_statsLog.log(evt);
-		#if !(defined(STATS_END_ONLY) && STATS_END_ONLY)
-			if (evt == Stats::NUM_ITERATIONS)
-				Stats::printTick(m_statsLog, std::cerr);
-		#endif
-	}
-
-	void logStatsSent(int df) {
-		m_statsLog.logSent(df);
-	}
-
-	void logStatsDup(int df) {
-		m_statsLog.logDup(df);
-	}
-#else
-	void logStats(Stats::EventType) {}
-	void logStatsSent(int) {}
-	void logStatsDup(int) {}
-#endif	
 	static constexpr uint64_t samplesPerSecond() {
 		return NumStreams * 1000000;
 	}
@@ -492,7 +463,7 @@ private:
 	// checks if a plane us currently transmitting
 	[[nodiscard]] bool isDuplicateInTime(uint8_t downlinkFormat, ICAOTable::Iterator it) noexcept {
     	if (timeUs() < m_cache.busyUntilUs(it)) {
-        	logStatsDup(downlinkFormat);
+        	Stats::logDup(downlinkFormat);
         	return true;
     	}
     	return false;

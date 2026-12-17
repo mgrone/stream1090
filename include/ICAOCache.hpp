@@ -21,6 +21,7 @@
 #include <limits>
 #include "CuckooMap.hpp"
 #include "IndexPool.hpp"
+#include "Stats.hpp"
 
 class ICAOTable {
 public:
@@ -156,8 +157,15 @@ public:
 		}
 
 		const uint16_t idx = m_pool.allocate();
-		if (idx == Pool::Invalid)
+		if (idx == Pool::Invalid) {
+			Stats::log(Stats::Event::ICAO_POOL_FULL);
 			return Iterator();
+		}
+
+		Stats::log(Stats::Event::ICAO_INSERTED);
+		doResetEntry(idx);
+		m_table[idx].icao = icaoWithCA;
+
 
 		doResetEntry(idx);
 		m_table[idx].icao = icaoWithCA;
@@ -166,6 +174,9 @@ public:
 		const uint16_t evictedRaw = m_map.insert(icao, created.raw());
 		if (evictedRaw != Map::Invalid) [[unlikely]] {
 			const uint16_t evictedIdx = Iterator(evictedRaw).index();
+			if (m_TTL[evictedIdx].ttl_trusted > 0)
+				Stats::log(Stats::Event::ICAO_DEMOTED);
+			Stats::log(Stats::Event::ICAO_EVICTED);
 			doResetEntry(evictedIdx);
 			m_pool.free(evictedIdx);
 		}
@@ -199,6 +210,7 @@ public:
 		m_TTL[idx].ttl         = TTL_not_trusted;
 
 		if (!entry.isTrusted()) {
+			Stats::log(Stats::Event::ICAO_PROMOTED);
 			const uint32_t icao = m_table[idx].icao & ICAOMask;
 			const Iterator verified = entry.verified();
 			[[maybe_unused]] const auto evicted = m_map.insert(icao, verified.raw());
@@ -327,6 +339,7 @@ private:
 
 		if (m_TTL[index].ttl_trusted > 0) {
 			if (--m_TTL[index].ttl_trusted == 0) {
+				Stats::log(Stats::Event::ICAO_DEMOTED);
 				[[maybe_unused]] const auto evicted = m_map.insert(icao, Iterator(index, false).raw());
 				assert(evicted == Map::Invalid && "Updating an existing key cannot evict");
 			}
@@ -334,12 +347,16 @@ private:
 
 		if (m_TTL[index].ttl > 0) {
 			if (--m_TTL[index].ttl == 0) {
+				if (m_TTL[index].ttl_trusted > 0)
+					Stats::log(Stats::Event::ICAO_DEMOTED);
+				Stats::log(Stats::Event::ICAO_EXPIRED);
 				doResetEntry(index);
 				m_map.erase(icao);
 				m_pool.free(index);
 			}
 		}
 	}
+
 
 	void doResetEntry(uint16_t index) noexcept {
 		m_table[index].icao = 0;
