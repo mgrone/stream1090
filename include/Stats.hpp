@@ -81,7 +81,6 @@ namespace Stats {
         }
 
         void tick(std::ostream& out = std::cerr) {
-            m_events[static_cast<std::size_t>(Event::NUM_ITERATIONS)]++;
             if constexpr (!GlobalOptions::StatsAtTheEndOnly) {
                 if (--m_ticksUntilPrint == 0) [[unlikely]] {
                     flushWindow(out);
