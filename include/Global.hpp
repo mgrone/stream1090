@@ -11,7 +11,7 @@
 
 // visible to every translation unit that instantiates a sampler
 #ifndef STREAM1090_VERSION
-#define STREAM1090_VERSION "261216_dev_new_core"
+#define STREAM1090_VERSION "261217_dev_new_core"
 #endif
 
 struct GlobalOptions {
@@ -54,30 +54,30 @@ struct GlobalOptions {
 
 namespace ProcessSignals {
 
-    static std::atomic<bool> g_shutdownRequested{false};
-    static std::atomic<bool> g_reloadRequested{false};
+    inline std::atomic<bool> g_shutdownRequested{false};
+    inline std::atomic<bool> g_reloadRequested{false};
 
-    inline bool shutdownRequested() {
+    inline bool shutdownRequested() noexcept {
         return g_shutdownRequested.load(std::memory_order_relaxed);
     }
 
-    inline bool reloadRequested() {
+    inline bool reloadRequested() noexcept {
         return g_reloadRequested.load(std::memory_order_relaxed);
     }
 
-    inline void clearReload() {
+    inline void clearReload() noexcept {
         g_reloadRequested.store(false, std::memory_order_relaxed);
     }
 
-    static void handle_sigint(int) {
+    inline void handle_sigint(int) noexcept {
         g_shutdownRequested.store(true, std::memory_order_relaxed);
     }
 
-    static void handle_sighup(int) {
+    inline void handle_sighup(int) noexcept {
         g_reloadRequested.store(true, std::memory_order_relaxed);
     }
 
-    inline void install() {
+    inline void install() noexcept {
         std::signal(SIGINT,  handle_sigint);
         std::signal(SIGTERM, handle_sigint);
         std::signal(SIGHUP,  handle_sighup);
