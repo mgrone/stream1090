@@ -114,6 +114,7 @@ public:
 		m_currTimeUs++;
 		// and log that we did one iteration at 1 MHz
 		Stats::log(Stats::Event::NUM_ITERATIONS);
+		Stats::tick();
 	}
 
 	// Dispatcher function for handling messages based on the downlink format
