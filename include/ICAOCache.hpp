@@ -41,11 +41,10 @@ public:
 	static constexpr uint32_t RejectedCandidateMaxTicks = 2'000'000;
 
 	// Altitude & squawk validation constants
-	static constexpr uint16_t SquawkUnset   = 0xFFFFu;
-	static constexpr int32_t  AltitudeUnset = std::numeric_limits<int32_t>::min();
-	static constexpr int32_t  ALT_min_ft    = -1000;
-	static constexpr int32_t  ALT_max_ft    = 65000;
-
+	static constexpr int32_t ALT_min_ft    = -1000;
+	static constexpr int32_t ALT_max_ft    = 65000;
+	static constexpr int32_t ALT_delta_ft  = 2000;
+	static constexpr int16_t AltitudeUnset = std::numeric_limits<int16_t>::min();
 
 	class Iterator {
 	public:
@@ -112,7 +111,7 @@ public:
 		m_table.fill(Entry{0});
 		m_TTL.fill(TTLEntry{0, 0});
 		m_msgStatTable.fill(MsgStatEntry{0});
-		m_squawkAlt.fill(SquawkAltState{});
+		m_squawkAlt.fill(SquawkAlt{0, 0, 0, AltitudeUnset});
 	}
 
 	// Simple lookup by ICAO hex
@@ -221,6 +220,7 @@ public:
 		return entry;
 	}
 
+
 	void markAsSeen(Iterator entry, uint8_t ttl = TTL_not_trusted) noexcept {
 		m_TTL[entry.index()].ttl = ttl;
 	}
@@ -233,64 +233,48 @@ public:
 		return entry.isValid() && (m_TTL[entry.index()].ttl > 0);
 	}
 
-	bool checkSquawk(Iterator entry, uint16_t newSqwk, uint64_t nowUs) noexcept {
-		auto& state = m_squawkAlt[entry.index()];
-
-		if (state.confirmed_sqwk == newSqwk) {
-			state.candidate_sqwk = SquawkUnset;
-			return true;
-		}
-
-		if (state.candidate_sqwk == newSqwk) {
-			const uint64_t dtUs = nowUs - state.candidate_sqwk_us;
-			if (dtUs >= 64 && dtUs <= 15'000'000) {
-				state.confirmed_sqwk = newSqwk;
-				state.candidate_sqwk = SquawkUnset;
-				return true;
-			}
-		}
-
-		state.candidate_sqwk    = newSqwk;
-		state.candidate_sqwk_us = nowUs;
-		return false;
-	}
-
-
-	[[nodiscard]] static constexpr int32_t maxAllowedAltDeltaFt(uint64_t dtUs) noexcept {
-		// 250 ft quantization/jitter margin + 150 ft/s (9,000 fpm) max vertical rate, capped at 2,500 ft
-		const int64_t rateMargin = (static_cast<int64_t>(dtUs) * 150) / 1'000'000;
-		const int64_t allowed    = 250 + rateMargin;
-		return static_cast<int32_t>(allowed > 2500 ? 2500 : allowed);
-	}
-
-	bool checkAltitude(Iterator entry, int32_t newAltFt, uint64_t nowUs) noexcept {
-		if (newAltFt < ALT_min_ft || newAltFt > ALT_max_ft)
+	bool checkSquawk(Iterator entry, uint16_t newSquawk) noexcept {
+		if (newSquawk == 0)
 			return false;
 
 		auto& state = m_squawkAlt[entry.index()];
-
-		if (state.confirmed_alt_ft != AltitudeUnset) {
-			const uint64_t dtUs = nowUs - state.confirmed_alt_us;
-			if (dtUs <= 20'000'000 && std::abs(newAltFt - state.confirmed_alt_ft) <= maxAllowedAltDeltaFt(dtUs)) {
-				state.confirmed_alt_ft = newAltFt;
-				state.confirmed_alt_us = nowUs;
-				state.candidate_alt_ft = AltitudeUnset;
-				return true;
-			}
+		if (state.squawk == newSquawk) {
+			state.squawk_cnt = 1;
+			return true;
 		}
 
-		if (state.candidate_alt_ft != AltitudeUnset) {
-			const uint64_t dtUs = nowUs - state.candidate_alt_us;
-			if (dtUs >= 64 && dtUs <= 15'000'000 && std::abs(newAltFt - state.candidate_alt_ft) <= maxAllowedAltDeltaFt(dtUs)) {
-				state.confirmed_alt_ft = newAltFt;
-				state.confirmed_alt_us = nowUs;
-				state.candidate_alt_ft = AltitudeUnset;
-				return true;
-			}
+		if (state.squawk_cnt == 0) {
+			state.squawk = newSquawk;
+		} else {
+			state.squawk_cnt = 0;
+		}
+		return false;
+	}
+
+	bool checkAltitude(Iterator entry, int32_t newAlt) noexcept {
+		if (newAlt < ALT_min_ft || newAlt > ALT_max_ft)
+			return false;
+
+		auto& state = m_squawkAlt[entry.index()];
+		const auto newAlt25ft = static_cast<int16_t>(newAlt / 25);
+
+		if (state.altitude_25ft == AltitudeUnset) {
+			state.altitude_25ft = newAlt25ft;
+			return false;
 		}
 
-		state.candidate_alt_ft = newAltFt;
-		state.candidate_alt_us = nowUs;
+		const int32_t delta = std::abs(static_cast<int32_t>(state.altitude_25ft) * 25 - newAlt);
+		if (delta <= ALT_delta_ft) {
+			state.altitude_25ft = newAlt25ft;
+			state.altitude_cnt  = 1;
+			return true;
+		}
+
+		if (state.altitude_cnt == 0) {
+			state.altitude_25ft = newAlt25ft;
+		} else {
+			state.altitude_cnt = 0;
+		}
 		return false;
 	}
 
@@ -316,17 +300,11 @@ private:
 		uint64_t busy_until_us;
 	};
 
-	struct SquawkAltState {
-		// Altitude state (stored directly in feet as int32_t — no / 25 quantization)
-		uint64_t confirmed_alt_us = 0;
-		uint64_t candidate_alt_us = 0;
-		int32_t  confirmed_alt_ft = AltitudeUnset;
-		int32_t  candidate_alt_ft = AltitudeUnset;
-
-		// Squawk state (13-bit ID field)
-		uint64_t candidate_sqwk_us = 0;
-		uint16_t confirmed_sqwk    = SquawkUnset;
-		uint16_t candidate_sqwk    = SquawkUnset;
+	struct SquawkAlt {
+		uint16_t squawk_cnt : 3;
+		uint16_t squawk     : 13;
+		uint8_t  altitude_cnt;
+		int16_t  altitude_25ft;
 	};
 
 	struct RejectedFrameEntry {
@@ -380,11 +358,12 @@ private:
 		}
 	}
 
+
 	void doResetEntry(uint16_t index) noexcept {
 		m_table[index].icao = 0;
 		m_TTL[index] = TTLEntry{0, 0};
 		m_msgStatTable[index].busy_until_us = 0;
-		m_squawkAlt[index] = SquawkAltState{};
+		m_squawkAlt[index] = SquawkAlt{0, 0, 0, AltitudeUnset};
 		m_rejectedFrames[index] = RejectedFrameEntry{};
 	}
 
@@ -394,7 +373,7 @@ private:
 	
 	std::array<Entry, MaxPlanes>        		m_table{};
 	std::array<TTLEntry, MaxPlanes>     		m_TTL{};
-	std::array<SquawkAltState, MaxPlanes>    	m_squawkAlt{};
+	std::array<SquawkAlt, MaxPlanes>    		m_squawkAlt{};
 	std::array<MsgStatEntry, MaxPlanes> 		m_msgStatTable{};
 	std::array<RejectedFrameEntry, MaxPlanes> 	m_rejectedFrames{};
 
