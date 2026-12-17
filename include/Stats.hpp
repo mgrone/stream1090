@@ -304,7 +304,7 @@ namespace Stats {
     }
 
     inline void tick(std::ostream& out = std::cerr) {
-        if constexpr (GlobalOptions::StatsEnabled) {
+        if constexpr (GlobalOptions::StatsEnabled && !GlobalOptions::StatsAtTheEndOnly) {
             Collector::instance().tick(out);
         }
     }
