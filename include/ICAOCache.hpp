@@ -34,17 +34,18 @@ public:
 
 	// Time-to-live in seconds
 	static constexpr uint8_t TTL_not_trusted = 10;
-	static constexpr uint8_t TTL_trusted     = 30;
+	static constexpr uint8_t TTL_trusted     = 60;
 
 	// 1 MHz tick windows when corroborating rejected AP frames
 	static constexpr uint32_t RejectedCandidateMinTicks = 100;
 	static constexpr uint32_t RejectedCandidateMaxTicks = 2'000'000;
 
 	// Altitude & squawk validation constants
-	static constexpr int32_t ALT_min_ft    = -1000;
-	static constexpr int32_t ALT_max_ft    = 65000;
-	static constexpr int32_t ALT_delta_ft  = 2000;
-	static constexpr int16_t AltitudeUnset = std::numeric_limits<int16_t>::min();
+	static constexpr uint16_t SquawkUnset   = 0xFFFFu;
+	static constexpr int16_t  AltitudeUnset = std::numeric_limits<int16_t>::min();
+	static constexpr int32_t  ALT_min_ft    = -1000;
+	static constexpr int32_t  ALT_max_ft    = 65000;
+	static constexpr int32_t  ALT_delta_ft  = 2000;
 
 	class Iterator {
 	public:
@@ -111,7 +112,7 @@ public:
 		m_table.fill(Entry{0});
 		m_TTL.fill(TTLEntry{0, 0});
 		m_msgStatTable.fill(MsgStatEntry{0});
-		m_squawkAlt.fill(SquawkAlt{0, 0, 0, AltitudeUnset});
+		m_squawkAlt.fill(SquawkAltState{});
 	}
 
 	// Simple lookup by ICAO hex
@@ -134,6 +135,11 @@ public:
 		assert(it.isValid());
 		assert((m_table[it.index()].icao & ICAOMask) == (icaoWithCA & ICAOMask));
 		m_table[it.index()].icao = icaoWithCA;
+	}
+
+	// Gets the CA field of entry.
+	[[nodiscard]] uint8_t getCA(Iterator entry) const noexcept {
+		return static_cast<uint8_t>((m_table[entry.index()].icao >> 24) & 0x7u);
 	}
 
 	// Looks up an ICAO together with the transponder capabilities
@@ -233,21 +239,21 @@ public:
 		return entry.isValid() && (m_TTL[entry.index()].ttl > 0);
 	}
 
-	bool checkSquawk(Iterator entry, uint16_t newSquawk) noexcept {
-		if (newSquawk == 0)
-			return false;
-
+	bool checkSquawk(Iterator entry, uint16_t newSqwk) noexcept {
 		auto& state = m_squawkAlt[entry.index()];
-		if (state.squawk == newSquawk) {
-			state.squawk_cnt = 1;
+
+		if (state.confirmed_squawk == newSqwk) {
+			state.candidate_squawk = SquawkUnset;
 			return true;
 		}
 
-		if (state.squawk_cnt == 0) {
-			state.squawk = newSquawk;
-		} else {
-			state.squawk_cnt = 0;
+		if (state.candidate_squawk == newSqwk) {
+			state.confirmed_squawk = newSqwk;
+			state.candidate_squawk = SquawkUnset;
+			return true;
 		}
+
+		state.candidate_squawk = newSqwk;
 		return false;
 	}
 
@@ -256,25 +262,27 @@ public:
 			return false;
 
 		auto& state = m_squawkAlt[entry.index()];
-		const auto newAlt25ft = static_cast<int16_t>(newAlt / 25);
+		const auto newAlt25 = static_cast<int16_t>(newAlt / 25);
 
-		if (state.altitude_25ft == AltitudeUnset) {
-			state.altitude_25ft = newAlt25ft;
-			return false;
+		if (state.confirmed_alt25 != AltitudeUnset) {
+			const int32_t delta = std::abs(static_cast<int32_t>(state.confirmed_alt25) * 25 - newAlt);
+			if (delta <= ALT_delta_ft) {
+				state.confirmed_alt25 = newAlt25;
+				state.candidate_alt25 = AltitudeUnset;
+				return true;
+			}
 		}
 
-		const int32_t delta = std::abs(static_cast<int32_t>(state.altitude_25ft) * 25 - newAlt);
-		if (delta <= ALT_delta_ft) {
-			state.altitude_25ft = newAlt25ft;
-			state.altitude_cnt  = 1;
-			return true;
+		if (state.candidate_alt25 != AltitudeUnset) {
+			const int32_t candDelta = std::abs(static_cast<int32_t>(state.candidate_alt25) * 25 - newAlt);
+			if (candDelta <= ALT_delta_ft) {
+				state.confirmed_alt25 = newAlt25;
+				state.candidate_alt25 = AltitudeUnset;
+				return true;
+			}
 		}
 
-		if (state.altitude_cnt == 0) {
-			state.altitude_25ft = newAlt25ft;
-		} else {
-			state.altitude_cnt = 0;
-		}
+		state.candidate_alt25 = newAlt25;
 		return false;
 	}
 
@@ -300,11 +308,11 @@ private:
 		uint64_t busy_until_us;
 	};
 
-	struct SquawkAlt {
-		uint16_t squawk_cnt : 3;
-		uint16_t squawk     : 13;
-		uint8_t  altitude_cnt;
-		int16_t  altitude_25ft;
+	struct SquawkAltState {
+		uint16_t confirmed_squawk = SquawkUnset;
+		uint16_t candidate_squawk = SquawkUnset;
+		int16_t  confirmed_alt25  = AltitudeUnset;
+		int16_t  candidate_alt25  = AltitudeUnset;
 	};
 
 	struct RejectedFrameEntry {
@@ -363,7 +371,7 @@ private:
 		m_table[index].icao = 0;
 		m_TTL[index] = TTLEntry{0, 0};
 		m_msgStatTable[index].busy_until_us = 0;
-		m_squawkAlt[index] = SquawkAlt{0, 0, 0, AltitudeUnset};
+		m_squawkAlt[index] = SquawkAltState{};
 		m_rejectedFrames[index] = RejectedFrameEntry{};
 	}
 
@@ -373,7 +381,7 @@ private:
 	
 	std::array<Entry, MaxPlanes>        		m_table{};
 	std::array<TTLEntry, MaxPlanes>     		m_TTL{};
-	std::array<SquawkAlt, MaxPlanes>    		m_squawkAlt{};
+	std::array<SquawkAltState, MaxPlanes>    	m_squawkAlt{};
 	std::array<MsgStatEntry, MaxPlanes> 		m_msgStatTable{};
 	std::array<RejectedFrameEntry, MaxPlanes> 	m_rejectedFrames{};
 

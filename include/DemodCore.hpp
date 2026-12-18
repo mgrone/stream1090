@@ -176,25 +176,40 @@ public:
 		// at this point we can assume that icao is valid
 		const auto frame = m_shiftRegisters.extractAlignedFrameLong(streamIndex);
 
-		if ((downlinkFormat == 20) || (downlinkFormat == 16)) {
+		if (downlinkFormat == 16) {
+			if (!Plausibility::checkDF16(frame))
+				return false;
+
 			const auto alt_bits = ModeS::extractSquawkAlt_Long(frame);
 			const auto alt = ModeS::decodeAltitude(alt_bits);
-			const bool altitudeAccepted = alt && m_cache.checkAltitude(it, *alt);
-			if (!altitudeAccepted
+			if ((!alt || !m_cache.checkAltitude(it, *alt))
 					&& !m_cache.confirmRejectedLong(it, frame.high(), frame.low())) {
 				return false;
 			}
 		} else {
-			// downlinkFormat == 21
-			const auto sqwk = ModeS::extractSquawkAlt_Long(frame);
-			if (!m_cache.checkSquawk(it, sqwk)
-					&& !m_cache.confirmRejectedLong(it, frame.high(), frame.low())) {
+			// downlinkFormat == 20 or 21
+			if (!Plausibility::checkCommB(frame))
 				return false;
+
+			if (downlinkFormat == 20) {
+				const auto alt_bits = ModeS::extractSquawkAlt_Long(frame);
+				const auto alt = ModeS::decodeAltitude(alt_bits);
+				if ((!alt || !m_cache.checkAltitude(it, *alt))
+						&& !m_cache.confirmRejectedLong(it, frame.high(), frame.low())) {
+					return false;
+				}
+			} else {
+				const auto sqwk = ModeS::extractSquawkAlt_Long(frame);
+				if (!m_cache.checkSquawk(it, sqwk)
+						&& !m_cache.confirmRejectedLong(it, frame.high(), frame.low())) {
+					return false;
+				}
 			}
 		}
 
 		if (!it.isTrusted())
 			return false;
+
 		Stats::log(Stats::Event::COMM_B_GOOD_MESSAGE);
 		return sendFrameLongAligned(downlinkFormat, frame, it);
 	}
@@ -205,26 +220,40 @@ public:
 		// at this point we can assume that icao is valid
 		const auto frameShort = m_shiftRegisters.extractAlignedFrameShort(streamIndex);
 
-		if ((downlinkFormat == 4) || (downlinkFormat == 0)) {
+		if (downlinkFormat == 0) {
+			if (!Plausibility::checkDF0(frameShort))
+				return false;
+
 			const auto alt_bits = ModeS::extractSquawkAlt_Short(frameShort);
 			const auto alt = ModeS::decodeAltitude(alt_bits);
-			const bool altitudeAccepted = alt && m_cache.checkAltitude(it, *alt);
-			if (!altitudeAccepted
+			if ((!alt || !m_cache.checkAltitude(it, *alt))
 					&& !m_cache.confirmRejectedShort(it, frameShort)) {
 				return false;
 			}
 		} else {
-			// downlinkFormat == 5
-			const auto sqwk = ModeS::extractSquawkAlt_Short(frameShort);
-			if (!m_cache.checkSquawk(it, sqwk)
-					&& !m_cache.confirmRejectedShort(it, frameShort)) {
+			// downlinkFormat == 4 or 5
+			if (!Plausibility::checkSurv(frameShort))
 				return false;
+
+			if (downlinkFormat == 4) {
+				const auto alt_bits = ModeS::extractSquawkAlt_Short(frameShort);
+				const auto alt = ModeS::decodeAltitude(alt_bits);
+				if ((!alt || !m_cache.checkAltitude(it, *alt))
+						&& !m_cache.confirmRejectedShort(it, frameShort)) {
+					return false;
+				}
+			} else {
+				const auto sqwk = ModeS::extractSquawkAlt_Short(frameShort);
+				if (!m_cache.checkSquawk(it, sqwk)
+						&& !m_cache.confirmRejectedShort(it, frameShort)) {
+					return false;
+				}
 			}
 		}
 
 		if (!it.isTrusted())
 			return false;
-			
+
 		Stats::log(Stats::Event::ACAS_SURV_GOOD_MESSAGE);
 		return sendFrameShortAligned(downlinkFormat, frameShort, it);
 	}
@@ -265,17 +294,24 @@ public:
 	bool handleCleanExplicitICAO(int streamIndex, uint8_t df, CRC::crc_t crc, uint32_t icao, ICAOTable::Iterator it) noexcept {
 		if (df == 11) {
 			const uint64_t frameShort = m_shiftRegisters.extractAlignedFrameShort(streamIndex);
+			if (!Plausibility::checkDF11(frameShort))
+				return false;
+
 			const uint32_t icaoWithCA = ModeS::extractICAOWithCA_Short(frameShort);
 
 			if (it.isValid()) {
+				if (!m_cache.isTrusted(it)) {
+					const uint8_t storedCA = m_cache.getCA(it);
+					const uint8_t newCA    = ModeS::getField<ModeS::DF11::CA>(frameShort);
+					if ((storedCA == 0) != (newCA == 0))
+						return false;
+
+					it = m_cache.markAsTrustedSeen(it);
+				}
+
 				// Only refresh CA when CRC is strictly 0 (not overlaid with II/SI)
 				if (crc == 0)
 					m_cache.updateCA(it, icaoWithCA);
-
-				// Promote the entry from Tier-1 to Tier-2 (trusted)
-				// Note that crc < 80 so PI overlaid CRCs are able to promote
-				if (!m_cache.isTrusted(it))
-					it = m_cache.markAsTrustedSeen(it);
 
 				Stats::log(Stats::Event::DF11_GOOD_CRC);
 				return sendFrameShortAligned(11, frameShort, it);
@@ -312,12 +348,15 @@ public:
 			return sendFrameLongAligned(df, frame, it);
 		}
 
-		if (!Plausibility::checkICAO(icao)) {
+		if (!Plausibility::checkICAO(icao)) 
 			return false;
-		}
-		if (df == 17 && !Plausibility::checkDF17(frame)) {
+		if (df == 17 && !Plausibility::checkDF17(frame))
 			return false;
-		}
+		if (df == 18 && !Plausibility::checkDF18(frame))
+			return false;
+		if (df == 19 && !Plausibility::checkDF19(frame))
+			return false;
+
 		// For DF 18/19, bits 5..7 are CF/AF (not CA), so store 24-bit icao without those bits
 		const uint32_t storedIcao = (df == 17) ? icaoWithCA : icao;
 		// Add the hex to Tier-1

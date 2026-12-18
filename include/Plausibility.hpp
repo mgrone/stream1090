@@ -104,7 +104,7 @@ namespace Plausibility {
         return ca == 0 || ca >= 4;
     }
 
-    // Checks basic properties of a DF-17 frame
+        // Checks basic properties of a DF-17 frame
     [[nodiscard]] constexpr bool checkDF17(const Bits128& frame) noexcept {
         const auto ca = ModeS::getField<ModeS::DF17::CA>(frame);
         if ((1 <= ca) && (ca <= 3))
@@ -114,6 +114,73 @@ namespace Plausibility {
         if (tc == 0 || ((23 <= tc) && (tc <= 27)) || tc == 30)
             return false;
 
+        // Aircraft Identification (TC 1..4): reject all-zero 48-bit callsign noise
+        if (tc <= 4 && ((frame.low() >> 24) & 0x0000FFFFFFFFFFFFULL) == 0)
+            return false;
+
         return true;
+    }
+
+    // Checks basic properties of a DF-18 frame (ADS-B non-transponder / TIS-B / ADS-R)
+    [[nodiscard]] constexpr bool checkDF18(const Bits128& frame) noexcept {
+        // Bits 5..7 are Control Field (CF): 4 and 7 are reserved in DO-260B/C
+        const auto cf = ModeS::getField<ModeS::DF17::CA>(frame);
+        if (cf == 4 || cf == 7)
+            return false;
+
+        const auto tc = ModeS::getField<ModeS::DF17::Typecode>(frame);
+        if (tc == 0 || ((23 <= tc) && (tc <= 27)) || tc == 30)
+            return false;
+
+        return true;
+    }
+
+    // Checks basic properties of a DF-19 frame (Military Extended Squitter)
+    [[nodiscard]] constexpr bool checkDF19(const Bits128& frame) noexcept {
+        // Bits 5..7 are Application Field (AF): only AF == 0 is allocated
+        const auto af = ModeS::getField<ModeS::DF17::CA>(frame);
+        return af == 0;
+    }
+
+    // Checks Flight Status (FS) and Downlink Request (DR) on DF 4, 5, 20, 21
+    [[nodiscard]] constexpr bool checkFS_DR(uint8_t fs, uint8_t dr) noexcept {
+        // FS 6 and 7 are reserved in ICAO Annex 10
+        if (fs > 5)
+            return false;
+
+        // Valid DR values: 0, 1, 4, 5 (Comm-B/alert) and 16..31 (ELM); 2, 3, 6..15 are reserved
+        constexpr uint32_t validDrMask = 0xFFFF0033u;
+        return ((validDrMask >> dr) & 1u) != 0;
+    }
+
+    // Checks basic properties of DF 4 / DF 5 (Surveillance Altitude / Identity)
+    [[nodiscard]] constexpr bool checkSurv(uint64_t frameShort) noexcept {
+        const auto fs = ModeS::getField<ModeS::Surv::FlightStatus>(frameShort);
+        const auto dr = ModeS::getField<ModeS::Surv::DownlinkReq>(frameShort);
+        return checkFS_DR(fs, dr);
+    }
+
+    // Checks basic properties of DF 20 / DF 21 (Comm-B Altitude / Identity)
+    [[nodiscard]] constexpr bool checkCommB(const Bits128& frame) noexcept {
+        const auto fs = ModeS::getField<ModeS::CommB::FlightStatus>(frame);
+        const auto dr = ModeS::getField<ModeS::CommB::DownlinkReq>(frame);
+        return checkFS_DR(fs, dr);
+    }
+
+    // Checks Reply Information (RI) on DF 0 and DF 16
+    [[nodiscard]] constexpr bool checkRI(uint8_t ri) noexcept {
+        // RI 1, 5, 6, 7 are reserved in ICAO Annex 10
+        constexpr uint16_t validRiMask = 0xFF1Du;
+        return ((validRiMask >> ri) & 1u) != 0;
+    }
+
+    // Checks basic properties of DF 0 (Short ACAS)
+    [[nodiscard]] constexpr bool checkDF0(uint64_t frameShort) noexcept {
+        return checkRI(ModeS::getField<ModeS::DF0::Reply>(frameShort));
+    }
+
+    // Checks basic properties of DF 16 (Long ACAS)
+    [[nodiscard]] constexpr bool checkDF16(const Bits128& frame) noexcept {
+        return checkRI(ModeS::getField<ModeS::DF16::Reply>(frame));
     }
 }
